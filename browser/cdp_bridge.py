@@ -104,6 +104,7 @@ def launch_hdu_browser(
     window_pos: tuple[int, int] | None = (0, 0),
     extra_origins: list[str] | None = None,
     headless: bool = False,
+    no_sandbox: bool = False,
 ) -> subprocess.Popen:
     """Launch an isolated Chromium window ready for occluded background capture."""
     exe = find_browser_executable(browser)
@@ -132,6 +133,9 @@ def launch_hdu_browser(
         cmd.append(f"--window-position={window_pos[0]},{window_pos[1]}")
     if headless:
         cmd.append("--headless=new")
+    env_no_sandbox = os.environ.get("HDU_CHROME_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes")
+    if no_sandbox or env_no_sandbox:
+        cmd.append("--no-sandbox")
     cmd.append(url)
 
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -299,6 +303,7 @@ def handoff_to_headless(
     url_override: str | None = None,
     extra_origins: list[str] | None = None,
     require_url_substr: str = "",
+    no_sandbox: bool = False,
 ) -> tuple[subprocess.Popen, str]:
     """Read active play-center URL, close headed Chrome cleanly, relaunch headless."""
     prof = Path(profile_dir) if profile_dir else DEFAULT_PROFILE_DIR
@@ -326,6 +331,7 @@ def handoff_to_headless(
         window_size=window_size,
         extra_origins=extra_origins,
         headless=True,
+        no_sandbox=no_sandbox,
     )
     find_page_target(
         port=port,

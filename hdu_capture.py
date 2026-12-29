@@ -122,6 +122,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         window_size=(args.width, args.height),
         extra_origins=extra_origins,
         headless=args.headless,
+        no_sandbox=args.no_sandbox,
     )
     print(f"Launched {args.browser} (pid={proc.pid}, cdp_port={args.port}, headless={args.headless})", flush=True)
     print(f"Target silent virtual sink: {sink.sink_label} (idle={sink.idle}, peak={sink.peak:.4f})", flush=True)
@@ -497,6 +498,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         profile_dir=prof_dir,
         window_size=(args.width, args.height),
         url_override=args.url or None,
+        no_sandbox=args.no_sandbox,
     )
     print(f"Handed off to headless {args.browser} (pid={proc.pid}, cdp_port={args.port})", flush=True)
     print(f"Active URL: {active_url}", flush=True)
@@ -550,6 +552,7 @@ def _run_parallel_queue(
                 window_size=(args.width, args.height),
                 url_override=override,
                 extra_origins=extra_origins,
+                no_sandbox=args.no_sandbox,
             )
             spawned_headless = True
             print(
@@ -625,6 +628,8 @@ def _run_parallel_queue(
                 cmd.append("--from-start")
             elif args.from_start is False:
                 cmd.append("--no-from-start")
+            if args.no_sandbox:
+                cmd.append("--no-sandbox")
             if stop_file:
                 cmd.extend(["--stop-file", str(stop_file)])
             return cmd
@@ -728,6 +733,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             window_size=(args.width, args.height),
             url_override=override,
             extra_origins=extra_origins,
+            no_sandbox=args.no_sandbox,
         )
         spawned_headless = True
         print(
@@ -963,6 +969,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--sink", default="", help="Preferred virtual sink keyword")
     pl.add_argument("--extra-origin", action="append", default=[])
     pl.add_argument("--headless", action="store_true", help="Launch invisible headless Chromium (after 1-time QR login)")
+    pl.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (for nested sandbox environments)")
     pl.add_argument("--wait", action="store_true", help="Keep launcher alive until browser exits (use with daemon mode)")
     pl.set_defaults(func=cmd_launch)
 
@@ -974,6 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     ph.add_argument("--profile-dir", default="")
     ph.add_argument("--width", type=int, default=1920)
     ph.add_argument("--height", type=int, default=1080)
+    ph.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (for nested sandbox environments)")
     ph.add_argument("--wait", action="store_true", help="Keep launcher alive until headless browser exits")
     ph.set_defaults(func=cmd_handoff)
 
@@ -1009,6 +1017,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--handoff-headless", action="store_true", help="Close headed Chrome & relaunch active tab headless")
     pr.add_argument("--headless-url", default="", help="Launch headless Chrome directly to this URL")
     pr.add_argument("--keep-browser", action="store_true", help="Keep spawned headless browser alive after recording")
+    pr.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium (for nested sandbox environments)")
     pr.add_argument("--auto-config", action=argparse.BooleanOptionalAction, default=True)
     pr.add_argument("--auto-play", action=argparse.BooleanOptionalAction, default=True)
     pr.add_argument("--auto-pause", action=argparse.BooleanOptionalAction, default=True)
