@@ -60,7 +60,7 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.3.3"
+__version__ = "2.3.4"
 
 
 def _is_session_completed(session_dir: Path) -> bool:
@@ -260,6 +260,11 @@ def _record_single_session(
     prev_video_ts: float | None = None
     last_video_ts: float = 0.0
     lecture_captured_sec: float = 0.0
+    near_end_since: float | None = None
+    last_progress_wall: float = start_wall
+    stall_nudge_count: int = 0
+    last_nudge_wall: float = 0.0
+    step_delta: float = 0.0
     cloud_resume_reseek_done = False
     is_hdu_target = "course.hdu.edu.cn" in str(target.get("url") or "")
     stop_reason = "completed"
@@ -400,12 +405,59 @@ def _record_single_session(
                     continue
                 if start_video_ts is None:
                     start_video_ts = video_ts
+                step_delta = abs(video_ts - prev_video_ts) if prev_video_ts is not None else 0.0
+                if prev_video_ts is None or step_delta >= 0.15:
+                    last_progress_wall = now
+                    stall_nudge_count = 0
                 if prev_video_ts is not None:
                     delta = video_ts - prev_video_ts
                     if 0.0 <= delta <= 25.0:
                         lecture_captured_sec += delta
                 prev_video_ts = video_ts
                 last_video_ts = video_ts
+
+                # Near-end auto-stop (HDU players sometimes pause ~2s before duration without firing ended)
+                if duration >= 60.0 and video_ts >= (duration - 6.0) and (paused or step_delta < 0.05):
+                    if near_end_since is None:
+                        near_end_since = now
+                    elif (now - near_end_since) >= 4.0:
+                        print(
+                            f"[INFO] [{session_name}] Reached end of video ({video_ts:.1f}/{duration:.1f}s); stopping cleanly.",
+                            flush=True,
+                        )
+                        stop_reason = "video_ended"
+                        break
+                else:
+                    near_end_since = None
+
+                # Stall auto-nudge + fast-fail instead of hanging until max_minutes
+                if not paused and not ended and (duration <= 0 or video_ts < (duration - 6.0)):
+                    stalled_sec = now - last_progress_wall
+                    if stalled_sec >= 20.0 and stall_nudge_count < 2 and (now - last_nudge_wall) >= 20.0:
+                        stall_nudge_count += 1
+                        last_nudge_wall = now
+                        print(
+                            f"[WARN] [{session_name}] Playback stalled at {video_ts:.1f}s for {stalled_sec:.0f}s; "
+                            f"nudging playback (#{stall_nudge_count})...",
+                            flush=True,
+                        )
+                        try:
+                            cdp.evaluate(
+                                "document.querySelectorAll('video').forEach(v => { try { "
+                                "const t = v.currentTime || 0; "
+                                "if (Number.isFinite(v.duration) && t + 0.3 < v.duration) v.currentTime = t + 0.25; "
+                                "v.play().catch(()=>{}); } catch(_e) {} });",
+                                await_promise=False,
+                            )
+                        except Exception as exc:
+                            print(f"[WARN] [{session_name}] Stall nudge failed: {exc}", flush=True)
+                    if stalled_sec >= 75.0:
+                        print(
+                            f"[ERROR] [{session_name}] Playback remained stalled at {video_ts:.1f}s for >=75s; aborting cleanly.",
+                            flush=True,
+                        )
+                        stop_reason = "stalled_buffering"
+                        break
 
             # Self-healing retry if initial cold-start config ran before HDU controls appeared
             if (

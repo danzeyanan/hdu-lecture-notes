@@ -2,6 +2,11 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.3.4] - 2026-12-29
+### Added
+- **Near-end auto-stop**: stops cleanly with `stop_reason = "video_ended"` once a lecture pauses/freezes within the last `6.0s` of `duration` (`>= 60s`) for `>= 4.0s`, eliminating silent trailing tails on players that pause 2 seconds before `ended`.
+- **Stall auto-nudge & fast-fail**: gently nudges stuck playback (`currentTime += 0.25s`, `play()`) up to 2 times after `20s` without progress, and aborts cleanly with `stop_reason = "stalled_buffering"` if still frozen for `>= 75s` instead of hanging until `--max-minutes`.
+
 ## [2.3.3] - 2026-12-29
 ### Fixed
 - **Trusted click-first on HDU**: `CDPClient.select_hdu_session()` calls `Page.bringToFront` + `click_xy` first on `course.hdu.edu.cn` (since HDU's Vue sidebar requires trusted mouse clicks) while keeping single JS `hit.click()` first on mock pages.
