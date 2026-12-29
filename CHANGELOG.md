@@ -2,6 +2,16 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.3.0] - 2026-12-29
+### Added
+- Generalized `--parallel N` (1..8, automatically clamped to available active virtual audio sinks and pending sessions).
+- Auto-discovery and case-insensitive matching for VB-Cable (`CABLE Input`, `CABLE-A..D`, `Hi-Fi Cable`) and VoiceMeeter Banana/Potato (`VoiceMeeter Input`, `VoiceMeeter Aux Input`, `VoiceMeeter VAIO3 Input`) virtual audio endpoints alongside Steam Streaming Speakers & NetEase virtual speaker.
+- `--resume` flag for `--sessions` queues (skips sessions with completed `manifest.json`: `stop_reason == "video_ended"`, `silence_alert == false`, `file_bytes > 10KB`).
+- `test_11_resume_helper_and_voicemeeter_sink_matching` and `test_12_select_hdu_session_delayed_sidebar_mount`.
+
+### Fixed
+- Backported 15-second polling wait in `CDPClient.select_hdu_session()` so newly opened parallel windows wait for HDU's Vue `节次` sidebar to finish rendering before failing.
+
 ## [2.2.0] - 2026-12-29
 ### Added
 - `--parallel 2` dual virtual-sink concurrent queue orchestration (2 headless windows + 2 isolated Python worker subprocesses, measured `~3.95x` combined throughput on live HDU lectures with `> 100 dB` channel isolation).

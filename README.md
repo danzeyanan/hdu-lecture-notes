@@ -6,7 +6,7 @@
 
 - **耳机零外漏 / 零串音**：通过隔离 Chromium + 零依赖 stdlib WebSocket CDP `setSinkId`，把播放音频定向路由到本机静默虚拟声卡（`Steam Streaming Speakers` / `网易虚拟音频设备`），不改任何 Windows 系统音频设置。
 - **全隐形无头防最小化**：登录一次后支持 `--handoff-headless` 接管至 `--headless=new` + CDP `Page.captureScreenshot`，桌面零窗口、任务栏零图标。
-- **双虚拟声卡并发 `~4×` 提速**：支持 `--sessions "37,38" --parallel 2`，双窗口 + 双独立 Python 子进程并行录制不同节次（实测通道串音隔离度 `> 100 dB`，双 `2.0x` 综合等效 **`3.95×`**）。
+- **多虚拟声卡并发 `--parallel N`（`4×`~`8×` 提速）**：支持 `--sessions "37-40" --parallel N`（自动匹配本机空闲虚拟声卡：`Steam Streaming Speakers` / `网易虚拟音频设备` / `VB-Cable` / `Voicemeeter Banana`），多窗口 + 多独立 Python 子进程并行录制（2 并发实测等效 **`3.95×`**、串音隔离度 `> 100 dB`），并支持 `--resume` 断点续录。
 - **播放器全自动配置**：自动切换「`双屏` + 并排分屏 + 关闭流畅模式 + `教师1` 声道 + `2X` 倍速」、等待 `<video>` 与 UI 就绪后再开录（剔除冷启动转圈帧）、结束自动暂停。
 - **视觉智能处理（纯 PIL + NumPy，无 OpenCV）**：
   - PPT 双门控去重 + 红笔批注聚类定稿 + `3×2` 原尺寸拼图；
@@ -26,7 +26,7 @@
 1. **Python 3.11+**
 2. **FFmpeg**（已加入 `PATH`）
 3. **Google Chrome** 或 **Microsoft Edge**
-4. 至少 1 张静默虚拟播放设备（推荐 `Steam Streaming Speakers`；双并发 `--parallel 2` 需 2 张，例如再加 `网易虚拟音频设备`）
+4. 至少 1 张静默虚拟播放设备（推荐 `Steam Streaming Speakers`；2 并发再加 `网易虚拟音频设备`；4 并发可安装免费 `Voicemeeter Banana` 或 `VB-Cable`）
 
 ## 安装
 
@@ -59,12 +59,13 @@ python -m venv .venv
 ```
 （测试前几分钟可加 `--max-lecture-minutes 10`。）
 
-**多节无人值守 `~4×` 双开并发连录（从 `#/home` 自动点进课程）：**
+**多节无人值守并发连录（从 `#/home` 自动点进课程，支持 `--parallel N` 与 `--resume` 断点续录）：**
 ```powershell
 .\.venv\Scripts\python.exe .\hdu_capture.py record `
-  --course "数学物理方法" --sessions "38,39" --parallel 2 `
+  --course "数学物理方法" --sessions "36-39" --parallel 4 --resume `
   --auto-open-course --handoff-headless
 ```
+（自动按本机可用虚拟声卡数上限分摊，例如 2 张声卡自动跑 2 并发，装齐 Voicemeeter Banana 凑 4 张后自动跑 4 并发。）
 
 输出目录：`sessions/<课程名>/<节次ID>/`
 - `audio.mp3`（`16 kHz` 单声道 `64 kbps`，47 分钟课 @ `2.0x` 约 `10.8 MB`）

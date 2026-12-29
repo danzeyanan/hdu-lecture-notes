@@ -21,16 +21,16 @@ Python 解释器：`<PROJECT_DIR>\.venv\Scripts\python.exe`
 ```
 > 从 Agent Shell 启动时务必加 `--wait` 并配合 `IsDaemon=true` 常驻，防止终端退出回收子进程。
 
-### 阶段 2：后台静默采集（支持 `--parallel 2` 约 `4×` 并发）
+### 阶段 2：后台静默采集（支持 `--parallel N` 并发 + `--resume` 断点续录）
 单节隐形接管录制：
 ```powershell
 & '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' record `
   --course '<课程名>' --session '<节次ID>' --speed 2.0 --handoff-headless
 ```
-多节无人值守双开并发连录（自动从 `#/home` 点进课程、分摊至两张静默虚拟声卡，实测等效 `~3.95×`）：
+多节无人值守并发连录（自动从 `#/home` 点进课程、按本机可用虚拟声卡数自动分摊：Steam / 网易 / VB-Cable / Voicemeeter Banana）：
 ```powershell
 & '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' record `
-  --course '<课程名>' --sessions '38,39' --parallel 2 --auto-open-course --handoff-headless
+  --course '<课程名>' --sessions '36-39' --parallel 4 --resume --auto-open-course --handoff-headless
 ```
 - **默认自动化**：自动切换 **「双屏 + 并排分屏 + 关闭流畅模式」**、锁定 **「教师1」** 声道、切目标倍速、等 `<video>` 与 UI 就绪后再开录（剔除转圈页）、结束自动暂停；支持 `--max-lecture-minutes N` 按真实课程时长截断。
 - **黑板智能处理**：自适应 ROI + 顶部时钟避让 + 时序中值去人影 + 云台平移防重影 + 电子大屏自动跳过。

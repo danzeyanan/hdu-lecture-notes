@@ -27,9 +27,20 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 
 # Priority order based on empirical SNR/latency benchmarks on Windows 11.
+# Supports Steam/NetEase out of the box plus optional VB-Cable / VoiceMeeter virtual devices.
 VIRTUAL_SINK_PRIORITIES: list[tuple[str, str]] = [
     ("Steam Streaming Speakers", "扬声器 (Steam Streaming Speakers)"),
     ("网易虚拟音频设备", "扬声器 (网易虚拟音频设备)"),
+    ("CABLE Input", "CABLE Input (VB-Audio Virtual Cable)"),
+    ("CABLE-A Input", "CABLE-A Input (VB-Audio Cable A)"),
+    ("CABLE-B Input", "CABLE-B Input (VB-Audio Cable B)"),
+    ("CABLE-C Input", "CABLE-C Input (VB-Audio Cable C)"),
+    ("CABLE-D Input", "CABLE-D Input (VB-Audio Cable D)"),
+    ("Hi-Fi Cable Input", "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"),
+    ("VoiceMeeter Aux Input", "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)"),
+    ("VoiceMeeter VAIO3 Input", "VoiceMeeter VAIO3 Input (VB-Audio VoiceMeeter VAIO3)"),
+    ("VoiceMeeter Input", "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"),
+    ("Virtual Audio Cable", "Line 1 (Virtual Audio Cable)"),
 ]
 
 
@@ -113,31 +124,37 @@ def list_virtual_sinks() -> list[VirtualSinkInfo]:
             (i, p.get_device_info_by_index(i))
             for i in range(p.get_device_count())
         ]
+        seen_render_indices: set[int] = set()
         for kw, default_label in VIRTUAL_SINK_PRIORITIES:
+            kw_low = kw.lower()
             render = next(
                 (
                     (i, d)
                     for i, d in devices
-                    if d["hostApi"] == wasapi_idx
+                    if i not in seen_render_indices
+                    and d["hostApi"] == wasapi_idx
                     and not d.get("isLoopbackDevice", False)
                     and d["maxOutputChannels"] >= 2
-                    and kw in d["name"]
+                    and kw_low in d["name"].lower()
                 ),
                 None,
             )
+            if not render:
+                continue
+            r_idx, r_dev = render
             loopback = next(
                 (
                     (i, d)
                     for i, d in devices
                     if d["hostApi"] == wasapi_idx
                     and d.get("isLoopbackDevice", False)
-                    and kw in d["name"]
+                    and (r_dev["name"].lower() in d["name"].lower() or kw_low in d["name"].lower())
                 ),
                 None,
             )
-            if not render or not loopback:
+            if not loopback:
                 continue
-            r_idx, r_dev = render
+            seen_render_indices.add(r_idx)
             l_idx, l_dev = loopback
             st = ep_states.get(r_dev["name"], {})
             active = bool(st.get("active", True))
@@ -181,19 +198,21 @@ def pick_idle_virtual_sink(
             "(expected 'Steam Streaming Speakers' or '网易虚拟音频设备')."
         )
     if preferred_keyword:
-        matched = [s for s in sinks if preferred_keyword in s.sink_label or preferred_keyword in s.keyword]
+        pk = preferred_keyword.lower()
+        matched = [s for s in sinks if pk in s.sink_label.lower() or pk in s.keyword.lower()]
         if matched:
             return matched[0]
     if reuse_label:
+        rl = reuse_label.lower()
         reused = [
             s
             for s in sinks
             if s.active
             and not s.muted
             and (
-                reuse_label == s.sink_label
-                or s.keyword in reuse_label
-                or reuse_label in s.sink_label
+                rl == s.sink_label.lower()
+                or s.keyword.lower() in rl
+                or rl in s.sink_label.lower()
             )
         ]
         if reused:

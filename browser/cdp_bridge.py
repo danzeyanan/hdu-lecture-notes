@@ -657,7 +657,8 @@ class CDPClient:
                 const outs = devs.filter(d => d.kind === 'audiooutput');
                 state.availableOutputs = outs.map(d => d.label || '(unlabeled)');
                 for (const kw of (window.__hduSinkTargets || TARGETS)) {{
-                  const hit = outs.find(d => d.label && d.label.includes(kw));
+                  const kwLow = String(kw || '').toLowerCase();
+                  const hit = outs.find(d => d.label && d.label.toLowerCase().includes(kwLow));
                   if (hit && hit.deviceId) {{
                     state.sinkId = hit.deviceId;
                     state.targetLabel = hit.label;
@@ -1056,9 +1057,15 @@ class CDPClient:
           return {{ found: true, num: targetNum, title, meta, changed: !wasSelected }};
         }})()
         """
-        info = self.evaluate(click_js, await_promise=False) or {}
-        if not info.get("found"):
-            raise ValueError(f"Session {session_num:02d} not found in HDU 节次 list.")
+        info: dict[str, Any] = {}
+        find_deadline = time.monotonic() + min(15.0, wait_seconds)
+        while True:
+            info = self.evaluate(click_js, await_promise=False) or {}
+            if info.get("found"):
+                break
+            if time.monotonic() >= find_deadline:
+                raise ValueError(f"Session {session_num:02d} not found in HDU 节次 list.")
+            time.sleep(0.5)
 
         if info.get("changed"):
             time.sleep(1.2)

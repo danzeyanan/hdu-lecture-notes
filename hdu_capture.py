@@ -60,7 +60,35 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.2.0"
+__version__ = "2.3.0"
+
+
+def _is_session_completed(session_dir: Path) -> bool:
+    """Return True if a session folder holds a cleanly completed recording manifest."""
+    m_path = session_dir / "manifest.json"
+    if not m_path.is_file():
+        return False
+    try:
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        audio = m.get("audio") or {}
+        return (
+            m.get("stop_reason") == "video_ended"
+            and audio.get("silence_alert") is False
+            and int(audio.get("file_bytes", 0) or 0) > 10_000
+        )
+    except Exception:
+        return False
+
+
+def _build_target_keywords(primary_sink) -> list[str]:
+    kws = [primary_sink.keyword]
+    for s in list_virtual_sinks():
+        if s.keyword not in kws:
+            kws.append(s.keyword)
+    for fallback in ("Steam Streaming Speakers", "网易虚拟音频设备"):
+        if fallback not in kws:
+            kws.append(fallback)
+    return kws
 
 
 def _pick_primary_video(videos: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -518,25 +546,43 @@ def _run_parallel_queue(
     prof_dir: Path,
     stop_file: Path | None,
 ) -> int:
-    """Split --sessions across 2 headless windows + 2 isolated virtual-sink subprocesses."""
-    available_sinks = [s for s in list_virtual_sinks() if s.active and not s.muted]
-    if len(available_sinks) < 2:
-        print(
-            f"[WARN] Only {len(available_sinks)} active virtual sink(s) found; falling back to --parallel 1.",
-            flush=True,
-        )
-        return -1
-
-    sink1, sink2 = available_sinks[0], available_sinks[1]
+    """Split --sessions across N headless windows + N isolated virtual-sink subprocesses."""
     out_root = Path(args.out_root) if args.out_root else SESSIONS_DIR
     course_dir = out_root / args.course
     course_dir.mkdir(parents=True, exist_ok=True)
     queue_manifest_path = course_dir / "queue_manifest.json"
 
+    skipped_set: set[int] = set()
+    pending_sessions: list[int] = []
+    for s_num in session_nums:
+        s_dir = course_dir / f"S{s_num:02d}"
+        if args.resume and _is_session_completed(s_dir):
+            skipped_set.add(s_num)
+        else:
+            pending_sessions.append(s_num)
+
+    if skipped_set:
+        print(f"[INFO] [RESUME] Skipping completed session(s): {sorted(skipped_set)}", flush=True)
+    if not pending_sessions:
+        print("[INFO] [RESUME] All requested sessions are already completed.", flush=True)
+        return 0
+
+    available_sinks = [s for s in list_virtual_sinks() if s.active and not s.muted]
+    req_parallel = max(1, min(8, int(args.parallel)))
+    n_workers = min(req_parallel, len(available_sinks), len(pending_sessions))
+    if n_workers < 2:
+        print(
+            f"[WARN] Requested --parallel {req_parallel}, but usable_sinks={len(available_sinks)} "
+            f"and pending_sessions={len(pending_sessions)}; falling back to --parallel 1.",
+            flush=True,
+        )
+        return -1
+
+    selected_sinks = available_sinks[:n_workers]
     proc = None
     spawned_headless = False
     url_match = args.url_match
-    tgt2: dict[str, Any] | None = None
+    extra_targets: list[dict[str, Any]] = []
     extra_origins = [o.strip() for o in args.extra_origin if o.strip()] if args.extra_origin else None
 
     try:
@@ -556,7 +602,7 @@ def _run_parallel_queue(
             )
             spawned_headless = True
             print(
-                f"[INFO] [PARALLEL] Headless browser ready (pid={proc.pid}, port={args.port}, url={active_url[:90]})",
+                f"[INFO] [PARALLEL-{n_workers}] Headless browser ready (pid={proc.pid}, port={args.port}, url={active_url[:90]})",
                 flush=True,
             )
         else:
@@ -564,31 +610,34 @@ def _run_parallel_queue(
 
         tgt1 = find_page_target(port=args.port, url_match=url_match, wait_seconds=15.0)
         play_url = str(tgt1.get("url") or active_url)
+        worker_targets: list[dict[str, Any]] = [tgt1]
 
-        # Install early silent sink hooks on both windows before starting workers
+        # Install early silent sink hook on window 0 before opening additional windows
         c1 = CDPClient(tgt1["webSocketDebuggerUrl"], timeout=12.0)
         try:
             c1.enable_page()
-            c1.install_audio_sink_hook([sink1.keyword])
+            c1.install_audio_sink_hook([selected_sinks[0].keyword])
         finally:
             c1.close()
 
-        tgt2 = create_browser_window_target(
-            args.port, play_url, width=args.width, height=args.height, wait_seconds=15.0
-        )
-        c2 = CDPClient(tgt2["webSocketDebuggerUrl"], timeout=12.0)
-        try:
-            c2.enable_page()
-            c2.install_audio_sink_hook([sink2.keyword])
-        finally:
-            c2.close()
+        for i in range(1, n_workers):
+            tgt_i = create_browser_window_target(
+                args.port, play_url, width=args.width, height=args.height, wait_seconds=15.0
+            )
+            extra_targets.append(tgt_i)
+            worker_targets.append(tgt_i)
+            ci = CDPClient(tgt_i["webSocketDebuggerUrl"], timeout=12.0)
+            try:
+                ci.enable_page()
+                ci.install_audio_sink_hook([selected_sinks[i].keyword])
+            finally:
+                ci.close()
 
-        bucket_1 = session_nums[0::2]
-        bucket_2 = session_nums[1::2]
-        print(
-            f"[INFO] [PARALLEL] W1 ({sink1.sink_label}): {bucket_1} | W2 ({sink2.sink_label}): {bucket_2}",
-            flush=True,
-        )
+        buckets = [pending_sessions[i::n_workers] for i in range(n_workers)]
+        summary_parts = [
+            f"W{i + 1} ({selected_sinks[i].sink_label}): {buckets[i]}" for i in range(n_workers)
+        ]
+        print(f"[INFO] [PARALLEL-{n_workers}] " + " | ".join(summary_parts), flush=True)
 
         def build_child_cmd(target_id: str, sink_kw: str, bucket: list[int]) -> list[str]:
             cmd = [
@@ -628,17 +677,20 @@ def _run_parallel_queue(
                 cmd.append("--from-start")
             elif args.from_start is False:
                 cmd.append("--no-from-start")
+            if args.resume:
+                cmd.append("--resume")
             if args.no_sandbox:
                 cmd.append("--no-sandbox")
             if stop_file:
                 cmd.extend(["--stop-file", str(stop_file)])
             return cmd
 
-        p1 = subprocess.Popen(build_child_cmd(tgt1["id"], sink1.keyword, bucket_1))
-        p2 = subprocess.Popen(build_child_cmd(tgt2["id"], sink2.keyword, bucket_2))
-        rc1 = p1.wait()
-        rc2 = p2.wait()
-        print(f"[INFO] [PARALLEL] Workers exited: rc1={rc1}, rc2={rc2}", flush=True)
+        procs = [
+            subprocess.Popen(build_child_cmd(worker_targets[i]["id"], selected_sinks[i].keyword, buckets[i]))
+            for i in range(n_workers)
+        ]
+        rcs = [p.wait() for p in procs]
+        print(f"[INFO] [PARALLEL-{n_workers}] Workers exited: {rcs}", flush=True)
 
         results: list[dict[str, Any]] = []
         for s_num in session_nums:
@@ -650,7 +702,7 @@ def _run_parallel_queue(
                     results.append(
                         {
                             "session": s_name,
-                            "status": "ok",
+                            "status": "skipped_existing" if s_num in skipped_set else "ok",
                             "stop_reason": m.get("stop_reason"),
                             "visual_mode": m.get("visual_mode"),
                             "effective_speed": m.get("effective_speed"),
@@ -672,19 +724,20 @@ def _run_parallel_queue(
             "course": args.course,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "requested_sessions": session_nums,
-            "parallel_workers": 2,
+            "parallel_workers": n_workers,
             "capture_backend": "cdp",
             "speed_hint": float(args.speed),
             "results": results,
         }
         queue_manifest_path.write_text(json.dumps(queue_data, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n=== Parallel Queue Manifest saved: {queue_manifest_path} ===", flush=True)
-        return 0 if (rc1 == 0 and rc2 == 0) else 1
+        return 0 if all(rc == 0 for rc in rcs) else 1
     finally:
-        if tgt2 and tgt2.get("id"):
-            close_browser_target(args.port, tgt2["id"])
+        for tgt_i in extra_targets:
+            if tgt_i.get("id"):
+                close_browser_target(args.port, tgt_i["id"])
         if spawned_headless and not args.keep_browser:
-            print("[INFO] [PARALLEL] Closing spawned headless browser cleanly...", flush=True)
+            print(f"[INFO] [PARALLEL-{n_workers}] Closing spawned headless browser cleanly...", flush=True)
             close_cdp_browser(port=args.port, profile_dir=prof_dir, wait_seconds=8.0)
             if proc is not None:
                 try:
@@ -711,7 +764,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         play_url_override = open_hdu_course_play_center(port=args.port, course_keyword=args.course)
         print(f"[INFO] Auto-opened course '{args.course}' play-center URL.", flush=True)
 
-    if args.parallel == 2 and session_nums and len(session_nums) >= 2 and not args.target_id:
+    if args.parallel >= 2 and session_nums and len(session_nums) >= 2 and not args.target_id:
         par_rc = _run_parallel_queue(args, session_nums, play_url_override, prof_dir, stop_file)
         if par_rc >= 0:
             return par_rc
@@ -757,9 +810,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         cdp.enable_page()
         if spawned_headless:
             sink = pick_idle_virtual_sink(preferred_keyword=args.sink or None)
-            target_kws = [sink.keyword] + [
-                k for k in ("Steam Streaming Speakers", "网易虚拟音频设备") if k != sink.keyword
-            ]
+            target_kws = _build_target_keywords(sink)
             # Install MutationObserver + play() mute-gate BEFORE Vue mounts <video>
             # so 0.0s of audio leaks to headphones on page load.
             early_sink_state = cdp.install_audio_sink_hook(target_kws)
@@ -782,9 +833,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 preferred_keyword=args.sink or None,
                 reuse_label=reuse_label,
             )
-            target_kws = [sink.keyword] + [
-                k for k in ("Steam Streaming Speakers", "网易虚拟音频设备") if k != sink.keyword
-            ]
+            target_kws = _build_target_keywords(sink)
         print(
             f"[INFO] Selected virtual sink: {sink.sink_label} "
             f"(idle={sink.idle}, peak={sink.peak:.4f}, reuse_label={reuse_label})",
@@ -841,6 +890,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                     break
                 s_name = f"S{s_num:02d}"
                 s_dir = course_dir / s_name
+                if args.resume and _is_session_completed(s_dir):
+                    print(f"[RESUME] Skipping already-completed session {s_name}.", flush=True)
+                    queue_data["results"].append({"session": s_name, "status": "skipped_existing", "manifest_path": str(s_dir / "manifest.json")})
+                    if not args.no_queue_manifest:
+                        queue_manifest_path.write_text(json.dumps(queue_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    continue
                 print(f"\n[QUEUE] Switching to session {s_name}...", flush=True)
                 try:
                     sel = cdp.select_hdu_session(s_num, wait_seconds=20.0)
@@ -989,7 +1044,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--course", required=True)
     pr.add_argument("--session", default="", help="Single session ID (e.g. S39)")
     pr.add_argument("--sessions", default="", help="Batch session queue (e.g. '37,38,39' or '37-39')")
-    pr.add_argument("--parallel", type=int, choices=[1, 2], default=1, help="Concurrent virtual-sink workers for --sessions (1 or 2)")
+    pr.add_argument("--parallel", type=int, default=1, help="Concurrent virtual-sink workers for --sessions (1..8, clamped to available virtual sinks)")
+    pr.add_argument("--resume", action="store_true", help="Skip sessions that already have a completed manifest.json (video_ended, no silence_alert)")
     pr.add_argument("--auto-open-course", action="store_true", help="Auto-click matching --course card on #/home before handoff")
     pr.add_argument("--out-root", default="", help="Optional root output directory (defaults to ./sessions)")
     pr.add_argument("--session-dir", default="")

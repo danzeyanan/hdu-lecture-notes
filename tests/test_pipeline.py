@@ -48,7 +48,7 @@ from browser.cdp_bridge import (
     find_page_target,
     launch_hdu_browser,
 )
-from hdu_capture import main as cli_main, parse_session_list
+from hdu_capture import _is_session_completed, main as cli_main, parse_session_list
 from vision.blackboard import (
     BlackboardTracker,
     _detect_camera_pan,
@@ -1321,6 +1321,146 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
             httpd.shutdown()
             httpd.server_close()
             _cleanup_path(tmp_dir)
+
+    def test_11_resume_helper_and_voicemeeter_sink_matching(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="hdu_resume_", dir=str(TEST_OUT_DIR)))
+        try:
+            missing_dir = tmp_dir / "S01"
+            self.assertFalse(_is_session_completed(missing_dir))
+
+            no_manifest = tmp_dir / "S02"
+            no_manifest.mkdir()
+            (no_manifest / "audio.mp3").write_bytes(b"0" * 30000)
+            self.assertFalse(_is_session_completed(no_manifest))
+
+            partial = tmp_dir / "S03"
+            partial.mkdir()
+            (partial / "manifest.json").write_text(
+                json.dumps({"stop_reason": "max_minutes_reached", "audio": {"silence_alert": False, "file_bytes": 50000}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_session_completed(partial))
+
+            silent = tmp_dir / "S04"
+            silent.mkdir()
+            (silent / "manifest.json").write_text(
+                json.dumps({"stop_reason": "video_ended", "audio": {"silence_alert": True, "file_bytes": 50000}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_session_completed(silent))
+
+            done = tmp_dir / "S05"
+            done.mkdir()
+            (done / "manifest.json").write_text(
+                json.dumps({"stop_reason": "video_ended", "audio": {"silence_alert": False, "file_bytes": 50000}}),
+                encoding="utf-8",
+            )
+            self.assertTrue(_is_session_completed(done))
+
+            fake_4_sinks = [
+                loopback_recorder.VirtualSinkInfo(
+                    keyword="Steam Streaming Speakers", sink_label="扬声器 (Steam Streaming Speakers)",
+                    render_index=25, render_name="扬声器 (Steam Streaming Speakers)",
+                    loopback_index=34, loopback_name="扬声器 (Steam Streaming Speakers) [Loopback]",
+                    sample_rate=48000, channels=2, active=True, muted=False, peak=0.0, idle=True,
+                ),
+                loopback_recorder.VirtualSinkInfo(
+                    keyword="网易虚拟音频设备", sink_label="扬声器 (网易虚拟音频设备)",
+                    render_index=26, render_name="扬声器 (网易虚拟音频设备)",
+                    loopback_index=35, loopback_name="扬声器 (网易虚拟音频设备) [Loopback]",
+                    sample_rate=48000, channels=2, active=True, muted=False, peak=0.0, idle=True,
+                ),
+                loopback_recorder.VirtualSinkInfo(
+                    keyword="VoiceMeeter Input", sink_label="VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                    render_index=28, render_name="VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+                    loopback_index=38, loopback_name="VoiceMeeter Input (VB-Audio VoiceMeeter VAIO) [Loopback]",
+                    sample_rate=48000, channels=2, active=True, muted=False, peak=0.0, idle=True,
+                ),
+                loopback_recorder.VirtualSinkInfo(
+                    keyword="VoiceMeeter Aux Input", sink_label="VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                    render_index=29, render_name="VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+                    loopback_index=39, loopback_name="VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO) [Loopback]",
+                    sample_rate=48000, channels=2, active=True, muted=False, peak=0.0, idle=True,
+                ),
+            ]
+            with mock.patch.object(loopback_recorder, "list_virtual_sinks", return_value=fake_4_sinks):
+                hit = loopback_recorder.pick_idle_virtual_sink(preferred_keyword="voicemeeter aux input")
+                self.assertEqual(hit.render_index, 29)
+                reused = loopback_recorder.pick_idle_virtual_sink(reuse_label="voicemeeter input (vb-audio voicemeeter vaio)")
+                self.assertEqual(reused.render_index, 28)
+            print("[PASS] Test 11 resume helper + VoiceMeeter 4-sink matching verified")
+        finally:
+            _cleanup_path(tmp_dir)
+
+    @unittest.skipIf(_IS_CI, "Requires local Windows Chrome")
+    def test_12_select_hdu_session_delayed_sidebar_mount(self) -> None:
+        html = """<!doctype html><html><head><meta charset="utf-8"><title>HDU_DELAY_SIDEBAR</title></head>
+<body>
+  <video id="v1" duration="10" playsinline></video>
+  <div class="splitpanes__pane right-pane">
+    <div class="module-tab"><div class="tab-item active">节次</div></div>
+    <div class="course-list-wrapper" id="mount"></div>
+  </div>
+  <script>
+    setTimeout(() => {
+      document.getElementById('mount').innerHTML = `
+        <div class="list-item student selected">
+          <div class="list-index"><div class="index">01</div></div>
+          <div class="list-item__right"><div class="list-item__right-top"><div class="title sle">S1</div></div><div class="list-item__right-bottom"><div class="bottom-left sle">t1</div></div></div>
+        </div>
+        <div class="list-item student">
+          <div class="list-index"><div class="index">02</div></div>
+          <div class="list-item__right"><div class="list-item__right-top"><div class="title sle">S2</div></div><div class="list-item__right-bottom"><div class="bottom-left sle">t2</div></div></div>
+        </div>`;
+      document.querySelectorAll('.course-list-wrapper .list-item').forEach(item => {
+        item.addEventListener('click', () => {
+          document.querySelectorAll('.course-list-wrapper .list-item').forEach(x => x.classList.remove('selected'));
+          item.classList.add('selected');
+        });
+      });
+    }, 1200);
+  </script>
+</body></html>"""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                b = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        http_port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        cdp_port = find_free_port()
+        tmp_prof = Path(tempfile.mkdtemp(prefix="hdu_delay_", dir=str(TEST_OUT_DIR)))
+        proc = launch_hdu_browser(
+            url=f"http://127.0.0.1:{http_port}/",
+            browser="chrome",
+            port=cdp_port,
+            profile_dir=tmp_prof,
+            window_size=(1280, 720),
+            headless=True,
+        )
+        try:
+            target = find_page_target(port=cdp_port, url_match=f"127.0.0.1:{http_port}", wait_seconds=10.0)
+            cdp = CDPClient(target["webSocketDebuggerUrl"], timeout=8.0)
+            try:
+                sel = cdp.select_hdu_session(2, wait_seconds=10.0)
+                self.assertTrue(sel["changed"])
+                after = cdp.list_hdu_sessions()
+                self.assertTrue(after[1]["selected"])
+                print("[PASS] Test 12 delayed sidebar polling succeeded")
+            finally:
+                cdp.close()
+        finally:
+            _kill_process_tree(proc.pid, proc)
+            httpd.shutdown()
+            httpd.server_close()
+            _cleanup_path(tmp_prof)
 
 
 if __name__ == "__main__":

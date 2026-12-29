@@ -10,7 +10,7 @@
 
 ## 后台运行规则
 - **无窗口一键接管（推荐）**：传 `--handoff-headless` 自动接管播放页并拉起 `--headless=new` + CDP `Page.captureScreenshot`（桌面上无窗口、任务栏无图标，彻底避免误点最小化）。加 `--auto-open-course` 可直接从 `#/home` 点进目标课程。
-- **双虚拟声卡并发**：传 `--sessions "38,39" --parallel 2` 会自动开启 2 个无头窗口与 2 个独立 Python 子进程，分别绑定两张虚拟声卡（如 `Steam Streaming Speakers` 与 `网易虚拟音频设备`），避免 PortAudio 同进程多线程竞态。
+- **多虚拟声卡并发**：传 `--sessions "36-39" --parallel N --resume` 会自动按本机可用虚拟声卡数（Steam / 网易 / VB-Cable / Voicemeeter Banana）开启多无头窗口与独立 Python 子进程，避免 PortAudio 同进程多线程竞态，并跳过已完成节次。
 - **可见窗口模式**：可把窗口挡在其他软件后面，**不要点最小化 `—`**（最小化会导致窗口画面销毁，触发 `fallback_v3`）。
 
 ## 常见问题排查
