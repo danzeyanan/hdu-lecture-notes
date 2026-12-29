@@ -74,6 +74,11 @@ ENLARGED_PPT_BOX = (94, 367, 497, 669)
 TEST_OUT_DIR = PROJECT_ROOT / "tests" / "_artifacts"
 _IS_CI = os.environ.get("CI", "").lower() in ("1", "true", "yes") or sys.platform != "win32"
 _KEEP_ARTIFACTS = os.environ.get("HDU_KEEP_TEST_ARTIFACTS", "").strip() == "1"
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 def _cleanup_path(path: Path) -> None:
