@@ -1050,7 +1050,7 @@ class CDPClient:
         """
         return self.evaluate(js, await_promise=False) or []
 
-    def select_hdu_session(self, session_num: int, wait_seconds: float = 25.0) -> dict[str, Any]:
+    def select_hdu_session(self, session_num: int, wait_seconds: float = 35.0) -> dict[str, Any]:
         """Click session `session_num` in the HDU `节次` sidebar and verify the switch completed."""
         probe_js = f"""
         (() => {{
@@ -1087,15 +1087,13 @@ class CDPClient:
           }};
         }})()
         """
-        click_fallback_js = f"""
+        click_single_js = f"""
         (() => {{
           const targetNum = {int(session_num)};
           const items = Array.from(document.querySelectorAll('.course-list-wrapper .list-item'));
           const hit = items.find(el => parseInt((el.querySelector('.list-index .index')?.textContent || '').trim(), 10) === targetNum);
           if (!hit) return false;
           hit.scrollIntoView({{ block: 'center' }});
-          const titleEl = hit.querySelector('.list-item__right-top .title');
-          if (titleEl && typeof titleEl.click === 'function') titleEl.click();
           hit.click();
           return true;
         }})()
@@ -1115,21 +1113,12 @@ class CDPClient:
         before_url = str(info.get("beforeUrl") or "")
         was_selected = bool(info.get("wasSelected"))
 
-        def _dispatch_click(rect_info: dict[str, Any]) -> None:
-            w = float(rect_info.get("w", 0) or 0)
-            h = float(rect_info.get("h", 0) or 0)
-            if w > 0 and h > 0:
-                self.click_xy(float(rect_info["x"]), float(rect_info["y"]))
-            else:
-                self.evaluate(click_fallback_js, await_promise=False)
-
         if not was_selected:
-            time.sleep(0.15)
-            _dispatch_click(info.get("rect") or {})
+            self.evaluate(click_single_js, await_promise=False)
             time.sleep(1.5)
 
         start = time.monotonic()
-        retry_after = min(8.0, wait_seconds / 2.0)
+        retry_after = min(5.0, wait_seconds / 3.0)
         deadline = start + wait_seconds
         retried = False
         duration = 0.0
@@ -1145,14 +1134,15 @@ class CDPClient:
                   const url = location.href || '';
                   const vids = Array.from(document.querySelectorAll('video')).map(v => ({{
                     readyState: v.readyState || 0,
+                    networkState: v.networkState || 0,
+                    errorCode: v.error ? v.error.code : null,
                     duration: Number.isFinite(v.duration) ? v.duration : 0,
                   }}));
-                  let rect = null;
-                  if (hit) {{
-                    const r = hit.getBoundingClientRect();
-                    rect = {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
-                  }}
-                  return {{ selected, header, url, vids, rect }};
+                  const emptyEl = document.querySelector('.el-empty, .empty, .no-data, .video-empty');
+                  const bodyTxt = (document.body?.innerText || '');
+                  const noVodMatch = bodyTxt.match(/暂无回放|暂无视频|暂未上传|未生成回放/);
+                  const emptyHint = emptyEl ? (emptyEl.innerText || '').trim().slice(0, 80) : (noVodMatch ? noVodMatch[0] : '');
+                  return {{ selected, header, url, vids, emptyHint }};
                 }})()""",
                 await_promise=False,
             ) or {}
@@ -1181,14 +1171,18 @@ class CDPClient:
             if time.monotonic() >= deadline:
                 break
 
-            if (not retried) and (not was_selected) and (time.monotonic() - start >= retry_after):
+            if (not retried) and (not was_selected) and (not (selected and ctx_changed)) and (time.monotonic() - start >= retry_after):
                 retried = True
+                try:
+                    self.send("Page.bringToFront")
+                except Exception:
+                    pass
                 retry_probe = self.evaluate(probe_js, await_promise=False) or {}
                 r_info = retry_probe.get("rect") or {}
                 if float(r_info.get("w", 0) or 0) > 0 and float(r_info.get("h", 0) or 0) > 0:
                     self.click_xy(float(r_info["x"]), float(r_info["y"]))
-                    time.sleep(0.15)
-                self.evaluate(click_fallback_js, await_promise=False)
+                else:
+                    self.evaluate(click_single_js, await_promise=False)
                 time.sleep(0.8)
             time.sleep(0.35)
 
@@ -1196,6 +1190,7 @@ class CDPClient:
             raise RuntimeError(
                 f"Failed to switch to session {session_num:02d} within {wait_seconds:.1f}s "
                 f"(selected={last_chk.get('selected')}, duration={duration:.2f}, "
+                f"vids={last_chk.get('vids')}, emptyHint={last_chk.get('emptyHint')!r}, "
                 f"before_header={before_header!r}, after_header={last_chk.get('header')!r})."
             )
         if (not is_hdu) and (not switched_ok):

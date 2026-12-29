@@ -2,6 +2,11 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.3.2] - 2026-12-29
+### Fixed
+- **Clean single-click session selection** in `CDPClient.select_hdu_session()`: uses one clean JS `hit.click()` (avoiding unfocused `click_xy` misses and triple-clicks), only retries once with `Page.bringToFront` + `click_xy` if the DOM has not switched (`not (selected and ctx_changed)`), increases default timeout to `35.0s`, and logs `<video>` `networkState`/`errorCode` plus empty-state text (`暂无回放`/`暂无视频`) on failure.
+- **Accurate parallel error propagation**: child workers write `select_error.json` and return exit code `1` on `select_failed`, and `_run_parallel_queue()` surfaces `status: "select_failed"` + error message in `queue_manifest.json` instead of opaque `missing_manifest`.
+
 ## [2.3.1] - 2026-12-29
 ### Fixed
 - **Verified session switching** in `CDPClient.select_hdu_session()`: uses trusted CDP `click_xy`, polls for `.header-left`/URL change plus loaded `<video>` (`readyState >= 2`, `duration > 0`), retries once after `min(8s, wait/2)`, and raises `RuntimeError` instead of silently returning `duration: 0.0`.

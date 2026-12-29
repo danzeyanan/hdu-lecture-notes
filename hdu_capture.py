@@ -60,7 +60,7 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 
 def _is_session_completed(session_dir: Path) -> bool:
@@ -747,6 +747,21 @@ def _run_parallel_queue(
                 except Exception as exc:
                     results.append({"session": s_name, "status": "manifest_error", "error": str(exc)})
                     continue
+            sel_err_path = course_dir / s_name / "select_error.json"
+            if sel_err_path.is_file():
+                try:
+                    err_data = json.loads(sel_err_path.read_text(encoding="utf-8"))
+                    results.append(
+                        {
+                            "session": s_name,
+                            "status": "select_failed",
+                            "error": err_data.get("error"),
+                        }
+                    )
+                    continue
+                except Exception as exc:
+                    results.append({"session": s_name, "status": "select_failed", "error": str(exc)})
+                    continue
             results.append({"session": s_name, "status": "missing_manifest"})
 
         queue_data: dict[str, Any] = {
@@ -913,6 +928,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                 "results": [],
             }
             from_start = True if args.from_start is None else bool(args.from_start)
+            had_select_failure = False
             if not spawned_headless:
                 cdp.wait_for_videos(timeout=35.0, require_ready=False, wait_hdu_ui=True)
             for s_num in session_nums:
@@ -921,6 +937,12 @@ def cmd_record(args: argparse.Namespace) -> int:
                     break
                 s_name = f"S{s_num:02d}"
                 s_dir = course_dir / s_name
+                sel_err_path = s_dir / "select_error.json"
+                if sel_err_path.exists():
+                    try:
+                        sel_err_path.unlink()
+                    except Exception:
+                        pass
                 if args.resume and _is_session_completed(s_dir):
                     print(f"[RESUME] Skipping already-completed session {s_name}.", flush=True)
                     queue_data["results"].append({"session": s_name, "status": "skipped_existing", "manifest_path": str(s_dir / "manifest.json")})
@@ -929,10 +951,16 @@ def cmd_record(args: argparse.Namespace) -> int:
                     continue
                 print(f"\n[QUEUE] Switching to session {s_name}...", flush=True)
                 try:
-                    sel = cdp.select_hdu_session(s_num, wait_seconds=25.0)
+                    sel = cdp.select_hdu_session(s_num, wait_seconds=35.0)
                     print(f"[QUEUE] Selected {s_name}: {sel}", flush=True)
                 except Exception as exc:
+                    had_select_failure = True
                     print(f"[ERROR] Failed to select {s_name}: {exc}", flush=True)
+                    s_dir.mkdir(parents=True, exist_ok=True)
+                    sel_err_path.write_text(
+                        json.dumps({"session": s_name, "status": "select_failed", "error": str(exc)}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
                     queue_data["results"].append({"session": s_name, "status": "select_failed", "error": str(exc)})
                     if not args.no_queue_manifest:
                         queue_manifest_path.write_text(json.dumps(queue_data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -972,6 +1000,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                     break
             if not args.no_queue_manifest:
                 print(f"\n=== Queue Manifest saved: {queue_manifest_path} ===", flush=True)
+            if had_select_failure:
+                return 1
     finally:
         cdp.close()
         if spawned_headless and not args.keep_browser:
