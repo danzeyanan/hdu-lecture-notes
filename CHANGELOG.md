@@ -2,6 +2,12 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.3.3] - 2026-12-29
+### Fixed
+- **Trusted click-first on HDU**: `CDPClient.select_hdu_session()` calls `Page.bringToFront` + `click_xy` first on `course.hdu.edu.cn` (since HDU's Vue sidebar requires trusted mouse clicks) while keeping single JS `hit.click()` first on mock pages.
+- **Strict HDU UI config retry**: `_record_single_session()` requires `hduUiDetected == True` on `course.hdu.edu.cn` so inherited `videoRates=[2]` cannot skip retrying `双屏` + `关闭流畅模式` + `教师1`, and raises retry budget from `2` to `4`.
+- **Delayed cloud-resume `from_start` guard**: re-seeks all `<video>` elements to `0` once inside the recording loop if HDU cloud watch progress jumps past `20s` (or jumps `>25s` in one step) within the first `25s` of wall time, resetting bounded delta tracking cleanly.
+
 ## [2.3.2] - 2026-12-29
 ### Fixed
 - **Clean single-click session selection** in `CDPClient.select_hdu_session()`: uses one clean JS `hit.click()` (avoiding unfocused `click_xy` misses and triple-clicks), only retries once with `Page.bringToFront` + `click_xy` if the DOM has not switched (`not (selected and ctx_changed)`), increases default timeout to `35.0s`, and logs `<video>` `networkState`/`errorCode` plus empty-state text (`暂无回放`/`暂无视频`) on failure.

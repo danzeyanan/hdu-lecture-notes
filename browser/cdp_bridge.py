@@ -1114,7 +1114,19 @@ class CDPClient:
         was_selected = bool(info.get("wasSelected"))
 
         if not was_selected:
-            self.evaluate(click_single_js, await_promise=False)
+            if is_hdu:
+                r0 = info.get("rect") or {}
+                if float(r0.get("w", 0) or 0) > 0 and float(r0.get("h", 0) or 0) > 0:
+                    try:
+                        self.send("Page.bringToFront")
+                    except Exception:
+                        pass
+                    time.sleep(0.15)
+                    self.click_xy(float(r0["x"]), float(r0["y"]))
+                else:
+                    self.evaluate(click_single_js, await_promise=False)
+            else:
+                self.evaluate(click_single_js, await_promise=False)
             time.sleep(1.5)
 
         start = time.monotonic()

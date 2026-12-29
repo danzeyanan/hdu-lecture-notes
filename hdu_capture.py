@@ -60,7 +60,7 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.3.2"
+__version__ = "2.3.3"
 
 
 def _is_session_completed(session_dir: Path) -> bool:
@@ -260,6 +260,8 @@ def _record_single_session(
     prev_video_ts: float | None = None
     last_video_ts: float = 0.0
     lecture_captured_sec: float = 0.0
+    cloud_resume_reseek_done = False
+    is_hdu_target = "course.hdu.edu.cn" in str(target.get("url") or "")
     stop_reason = "completed"
     captured_frames = 0
     last_sink_state: dict[str, Any] = {}
@@ -294,8 +296,14 @@ def _record_single_session(
 
         config_applied = bool(
             (not args.auto_config)
-            or player_config.get("hduUiDetected")
-            or any(abs(float(r) - float(args.speed)) <= 0.05 for r in (player_config.get("videoRates") or []))
+            or (
+                player_config.get("hduUiDetected")
+                if is_hdu_target
+                else (
+                    player_config.get("hduUiDetected")
+                    or any(abs(float(r) - float(args.speed)) <= 0.05 for r in (player_config.get("videoRates") or []))
+                )
+            )
         )
         config_retries = 0
         last_retry_wall = time.monotonic()
@@ -362,6 +370,34 @@ def _record_single_session(
             video_ready = bool(primary and duration > 0 and int(primary.get("readyState", 0) or 0) >= 2)
 
             if video_ready:
+                if (
+                    from_start
+                    and not cloud_resume_reseek_done
+                    and wall_elapsed <= 25.0
+                    and (
+                        (prev_video_ts is not None and (video_ts - prev_video_ts) > 25.0)
+                        or (prev_video_ts is None and video_ts > 20.0)
+                    )
+                ):
+                    cloud_resume_reseek_done = True
+                    print(
+                        f"[INFO] [{session_name}] Delayed cloud resume jumped to {video_ts:.1f}s "
+                        f"(wall={wall_elapsed:.1f}s); re-seeking all videos to 0.",
+                        flush=True,
+                    )
+                    try:
+                        cdp.evaluate(
+                            "document.querySelectorAll('video').forEach(v => { try { v.currentTime = 0; } catch(_e) {} });",
+                            await_promise=False,
+                        )
+                    except Exception as exc:
+                        print(f"[WARN] [{session_name}] Delayed re-seek failed: {exc}", flush=True)
+                    start_video_ts = 0.0
+                    prev_video_ts = 0.0
+                    last_video_ts = 0.0
+                    lecture_captured_sec = 0.0
+                    time.sleep(0.4)
+                    continue
                 if start_video_ts is None:
                     start_video_ts = video_ts
                 if prev_video_ts is not None:
@@ -375,7 +411,7 @@ def _record_single_session(
             if (
                 args.auto_config
                 and not config_applied
-                and config_retries < 2
+                and config_retries < 4
                 and primary
                 and duration > 0
                 and (now - last_retry_wall) >= 3.0
@@ -391,7 +427,11 @@ def _record_single_session(
                 )
                 config_applied = bool(
                     player_config.get("hduUiDetected")
-                    or any(abs(float(r) - float(args.speed)) <= 0.05 for r in (player_config.get("videoRates") or []))
+                    if is_hdu_target
+                    else (
+                        player_config.get("hduUiDetected")
+                        or any(abs(float(r) - float(args.speed)) <= 0.05 for r in (player_config.get("videoRates") or []))
+                    )
                 )
                 print(f"[INFO] [{session_name}] Retry #{config_retries} player config: {player_config}", flush=True)
 
