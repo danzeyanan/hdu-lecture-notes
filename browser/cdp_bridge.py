@@ -416,31 +416,37 @@ def open_hdu_course_play_center(
         raise RuntimeError(f"No course.hdu.edu.cn tab found on port {port} to open '{course_keyword}'.")
 
     before_ids = {t["id"] for t in targets}
+    pos = None
+    find_deadline = time.monotonic() + 15.0
     c = CDPClient(home_tgt["webSocketDebuggerUrl"], timeout=10.0)
     try:
         c.enable_page()
         c.install_audio_sink_hook(["Steam Streaming Speakers", "网易虚拟音频设备"])
         if "#/home" not in str(c.evaluate("location.href") or ""):
             c.navigate("https://course.hdu.edu.cn/#/home")
-            time.sleep(3.5)
-        pos = c.evaluate(
-            f"""(() => {{
-                const kw = {json.dumps(course_keyword, ensure_ascii=False)};
-                const cards = Array.from(document.querySelectorAll('.lesson-card.card-item'))
-                    .filter(el => {{
-                        const t = (el.innerText || '');
-                        return t.includes(kw) && t.includes('共') && t.includes('节');
-                    }});
-                if (!cards.length) return null;
-                const card = cards[0];
-                card.scrollIntoView({{ block: 'center' }});
-                const inner = card.querySelector('.course-title') || card.querySelector('.img-top') || card;
-                const r = inner.getBoundingClientRect();
-                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
-            }})()"""
-        )
-        if not pos:
-            raise RuntimeError(f"Recorded course card matching '{course_keyword}' not found on #/home.")
+            time.sleep(2.0)
+        while True:
+            pos = c.evaluate(
+                f"""(() => {{
+                    const kw = {json.dumps(course_keyword, ensure_ascii=False)};
+                    const cards = Array.from(document.querySelectorAll('.lesson-card.card-item'))
+                        .filter(el => {{
+                            const t = (el.innerText || '');
+                            return t.includes(kw) && t.includes('共') && t.includes('节');
+                        }});
+                    if (!cards.length) return null;
+                    const card = cards[0];
+                    card.scrollIntoView({{ block: 'center' }});
+                    const inner = card.querySelector('.course-title') || card.querySelector('.img-top') || card;
+                    const r = inner.getBoundingClientRect();
+                    return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+                }})()"""
+            )
+            if pos:
+                break
+            if time.monotonic() >= find_deadline:
+                raise RuntimeError(f"Recorded course card matching '{course_keyword}' not found on #/home.")
+            time.sleep(0.5)
         time.sleep(0.3)
         c.click_xy(float(pos["x"]), float(pos["y"]))
     finally:
@@ -830,9 +836,16 @@ class CDPClient:
         timeout: float = 45.0,
         require_ready: bool = True,
         wait_hdu_ui: bool = True,
+        min_videos: int = 1,
     ) -> bool:
-        """Poll until at least one `<video>` has duration > 0 (and HDU UI controls if on HDU)."""
-        deadline = time.monotonic() + timeout
+        """Poll until at least one `<video>` has duration > 0 (and HDU UI controls if on HDU).
+
+        When `min_videos >= 2` on `course.hdu.edu.cn`, also waits (up to `min(timeout, 25.0)`s)
+        for at least 2 `<video>` elements with `videoWidth > 0`.
+        """
+        start = time.monotonic()
+        deadline = start + timeout
+        dual_deadline = start + min(timeout, 25.0)
         min_ready = 2 if require_ready else 1
         while time.monotonic() < deadline:
             try:
@@ -844,17 +857,23 @@ class CDPClient:
                 )
                 if vid_ok:
                     origin = str(tel.get("urlOrigin") or "")
-                    if wait_hdu_ui and "course.hdu.edu.cn" in origin:
+                    is_hdu = "course.hdu.edu.cn" in origin
+                    if wait_hdu_ui and is_hdu:
                         ui_ok = bool(
                             self.evaluate(
                                 "Boolean(document.querySelector('.control-popper'))",
                                 await_promise=False,
                             )
                         )
-                        if ui_ok:
-                            return True
-                    else:
-                        return True
+                        if not ui_ok:
+                            time.sleep(0.35)
+                            continue
+                    if min_videos >= 2 and is_hdu and time.monotonic() < dual_deadline:
+                        active_dims = sum(1 for v in vids if int(v.get("videoWidth", 0) or 0) > 0)
+                        if active_dims < min_videos:
+                            time.sleep(0.35)
+                            continue
+                    return True
             except Exception:
                 pass
             time.sleep(0.35)
@@ -1031,9 +1050,9 @@ class CDPClient:
         """
         return self.evaluate(js, await_promise=False) or []
 
-    def select_hdu_session(self, session_num: int, wait_seconds: float = 20.0) -> dict[str, Any]:
-        """Click session `session_num` in the HDU `节次` sidebar and wait until video loads."""
-        click_js = f"""
+    def select_hdu_session(self, session_num: int, wait_seconds: float = 25.0) -> dict[str, Any]:
+        """Click session `session_num` in the HDU `节次` sidebar and verify the switch completed."""
+        probe_js = f"""
         (() => {{
           const targetNum = {int(session_num)};
           const tabs = Array.from(document.querySelectorAll('.right-pane .tab-item'));
@@ -1046,53 +1065,149 @@ class CDPClient:
             const txt = (el.querySelector('.list-index .index')?.textContent || '').trim();
             return parseInt(txt, 10) === targetNum;
           }});
-          if (!hit) return {{ found: false }};
+          if (!hit) return {{ found: false, origin: location.origin || '' }};
           const title = (hit.querySelector('.list-item__right-top .title')?.textContent || '').trim();
           const meta = (hit.querySelector('.list-item__right-bottom .bottom-left')?.textContent || '').trim();
           const wasSelected = hit.classList.contains('selected');
-          if (!wasSelected) {{
-            hit.scrollIntoView({{ block: 'center' }});
-            hit.click();
-          }}
-          return {{ found: true, num: targetNum, title, meta, changed: !wasSelected }};
+          const beforeHeader = (document.querySelector('.header-left')?.innerText || '').trim();
+          const beforeUrl = location.href || '';
+          hit.scrollIntoView({{ block: 'center' }});
+          const r = hit.getBoundingClientRect();
+          return {{
+            found: true,
+            num: targetNum,
+            title,
+            meta,
+            wasSelected,
+            changed: !wasSelected,
+            origin: location.origin || '',
+            beforeHeader,
+            beforeUrl,
+            rect: {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }},
+          }};
+        }})()
+        """
+        click_fallback_js = f"""
+        (() => {{
+          const targetNum = {int(session_num)};
+          const items = Array.from(document.querySelectorAll('.course-list-wrapper .list-item'));
+          const hit = items.find(el => parseInt((el.querySelector('.list-index .index')?.textContent || '').trim(), 10) === targetNum);
+          if (!hit) return false;
+          hit.scrollIntoView({{ block: 'center' }});
+          const titleEl = hit.querySelector('.list-item__right-top .title');
+          if (titleEl && typeof titleEl.click === 'function') titleEl.click();
+          hit.click();
+          return true;
         }})()
         """
         info: dict[str, Any] = {}
         find_deadline = time.monotonic() + min(15.0, wait_seconds)
         while True:
-            info = self.evaluate(click_js, await_promise=False) or {}
+            info = self.evaluate(probe_js, await_promise=False) or {}
             if info.get("found"):
                 break
             if time.monotonic() >= find_deadline:
                 raise ValueError(f"Session {session_num:02d} not found in HDU 节次 list.")
             time.sleep(0.5)
 
-        if info.get("changed"):
-            time.sleep(1.2)
+        is_hdu = "course.hdu.edu.cn" in str(info.get("origin") or "")
+        before_header = str(info.get("beforeHeader") or "")
+        before_url = str(info.get("beforeUrl") or "")
+        was_selected = bool(info.get("wasSelected"))
 
-        deadline = time.monotonic() + wait_seconds
+        def _dispatch_click(rect_info: dict[str, Any]) -> None:
+            w = float(rect_info.get("w", 0) or 0)
+            h = float(rect_info.get("h", 0) or 0)
+            if w > 0 and h > 0:
+                self.click_xy(float(rect_info["x"]), float(rect_info["y"]))
+            else:
+                self.evaluate(click_fallback_js, await_promise=False)
+
+        if not was_selected:
+            time.sleep(0.15)
+            _dispatch_click(info.get("rect") or {})
+            time.sleep(1.5)
+
+        start = time.monotonic()
+        retry_after = min(8.0, wait_seconds / 2.0)
+        deadline = start + wait_seconds
+        retried = False
         duration = 0.0
-        while time.monotonic() < deadline:
+        switched_ok = False
+        last_chk: dict[str, Any] = {}
+        while True:
             chk = self.evaluate(
                 f"""(() => {{
                   const items = Array.from(document.querySelectorAll('.course-list-wrapper .list-item'));
                   const hit = items.find(el => parseInt((el.querySelector('.list-index .index')?.textContent || '').trim(), 10) === {int(session_num)});
                   const selected = Boolean(hit && hit.classList.contains('selected'));
+                  const header = (document.querySelector('.header-left')?.innerText || '').trim();
+                  const url = location.href || '';
                   const vids = Array.from(document.querySelectorAll('video')).map(v => ({{
                     readyState: v.readyState || 0,
                     duration: Number.isFinite(v.duration) ? v.duration : 0,
                   }}));
-                  return {{ selected, vids }};
+                  let rect = null;
+                  if (hit) {{
+                    const r = hit.getBoundingClientRect();
+                    rect = {{ x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                  }}
+                  return {{ selected, header, url, vids, rect }};
                 }})()""",
                 await_promise=False,
             ) or {}
+            last_chk = chk
+            selected = bool(chk.get("selected"))
+            header = str(chk.get("header") or "")
+            url = str(chk.get("url") or "")
             vids = chk.get("vids", [])
             ready = [v for v in vids if v.get("readyState", 0) >= 2 and v.get("duration", 0) > 0]
-            if chk.get("selected") and ready:
-                duration = max(float(v["duration"]) for v in ready)
+            ctx_changed = (
+                was_selected
+                or (not is_hdu)
+                or (not before_header)
+                or (header != before_header)
+                or (url != before_url)
+            )
+            if selected and ctx_changed:
+                if ready:
+                    duration = max(float(v["duration"]) for v in ready)
+                    switched_ok = True
+                    break
+                if not is_hdu:
+                    switched_ok = True
+                    break
+
+            if time.monotonic() >= deadline:
                 break
+
+            if (not retried) and (not was_selected) and (time.monotonic() - start >= retry_after):
+                retried = True
+                retry_probe = self.evaluate(probe_js, await_promise=False) or {}
+                r_info = retry_probe.get("rect") or {}
+                if float(r_info.get("w", 0) or 0) > 0 and float(r_info.get("h", 0) or 0) > 0:
+                    self.click_xy(float(r_info["x"]), float(r_info["y"]))
+                    time.sleep(0.15)
+                self.evaluate(click_fallback_js, await_promise=False)
+                time.sleep(0.8)
             time.sleep(0.35)
+
+        if is_hdu and (not switched_ok or duration <= 0):
+            raise RuntimeError(
+                f"Failed to switch to session {session_num:02d} within {wait_seconds:.1f}s "
+                f"(selected={last_chk.get('selected')}, duration={duration:.2f}, "
+                f"before_header={before_header!r}, after_header={last_chk.get('header')!r})."
+            )
+        if (not is_hdu) and (not switched_ok):
+            raise RuntimeError(
+                f"Failed to select mock session {session_num:02d} within {wait_seconds:.1f}s "
+                f"(selected={last_chk.get('selected')})."
+            )
+
         info["duration"] = round(duration, 2)
+        info["afterHeader"] = str(last_chk.get("header") or "")
+        info["retried"] = retried
+        info.pop("rect", None)
         return info
 
     def close(self) -> None:

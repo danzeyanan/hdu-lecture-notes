@@ -60,7 +60,7 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 
 
 def _is_session_completed(session_dir: Path) -> bool:
@@ -257,7 +257,9 @@ def _record_single_session(
     max_sec = float(args.max_minutes) * 60.0
     max_lecture_sec = float(getattr(args, "max_lecture_minutes", 0.0) or 0.0) * 60.0
     start_video_ts: float | None = None
+    prev_video_ts: float | None = None
     last_video_ts: float = 0.0
+    lecture_captured_sec: float = 0.0
     stop_reason = "completed"
     captured_frames = 0
     last_sink_state: dict[str, Any] = {}
@@ -266,7 +268,8 @@ def _record_single_session(
 
     try:
         # Ensure `<video>` metadata and HDU player controls are mounted before starting audio/capture
-        cdp.wait_for_videos(timeout=45.0, require_ready=True, wait_hdu_ui=True)
+        req_videos = 2 if args.layout == "双屏" else 1
+        cdp.wait_for_videos(timeout=45.0, require_ready=True, wait_hdu_ui=True, min_videos=req_videos)
         last_sink_state = cdp.install_audio_sink_hook(target_kws)
         print(
             f"[INFO] [{session_name}] Audio sink hook: target={last_sink_state.get('targetLabel')} "
@@ -313,6 +316,24 @@ def _record_single_session(
         if args.auto_play:
             play_res = cdp.set_playback_state(True)
             print(f"[INFO] [{session_name}] Auto-play: {play_res}", flush=True)
+            if from_start:
+                time.sleep(1.5)
+                try:
+                    post_tel = cdp.get_player_telemetry()
+                    post_primary = _pick_primary_video(post_tel.get("videos", [])) if post_tel else None
+                    if post_primary and float(post_primary.get("currentTime", 0.0) or 0.0) > 15.0:
+                        print(
+                            f"[INFO] [{session_name}] Cloud resume jumped to "
+                            f"{float(post_primary['currentTime']):.1f}s; re-seeking all videos to 0.",
+                            flush=True,
+                        )
+                        cdp.evaluate(
+                            "document.querySelectorAll('video').forEach(v => { try { v.currentTime = 0; } catch(_e) {} });",
+                            await_promise=False,
+                        )
+                        time.sleep(0.5)
+                except Exception as exc:
+                    print(f"[WARN] [{session_name}] Cloud-resume guard check failed: {exc}", flush=True)
 
         while True:
             now = time.monotonic()
@@ -343,6 +364,11 @@ def _record_single_session(
             if video_ready:
                 if start_video_ts is None:
                     start_video_ts = video_ts
+                if prev_video_ts is not None:
+                    delta = video_ts - prev_video_ts
+                    if 0.0 <= delta <= 25.0:
+                        lecture_captured_sec += delta
+                prev_video_ts = video_ts
                 last_video_ts = video_ts
 
             # Self-healing retry if initial cold-start config ran before HDU controls appeared
@@ -386,7 +412,7 @@ def _record_single_session(
                 )
                 last_sync_wall = now
 
-            if max_lecture_sec > 0 and start_video_ts is not None and (video_ts - start_video_ts) >= max_lecture_sec:
+            if max_lecture_sec > 0 and lecture_captured_sec >= max_lecture_sec:
                 stop_reason = "max_lecture_minutes_reached"
                 break
 
@@ -475,7 +501,7 @@ def _record_single_session(
         bb_records = bb_tracker.finalize() if bb_tracker is not None else []
 
     effective_speed = _compute_effective_speed(sync_points, fallback_speed=float(args.speed))
-    lecture_captured_sec = round(max(0.0, last_video_ts - start_video_ts), 2) if start_video_ts is not None else 0.0
+    lecture_captured_sec_rounded = round(lecture_captured_sec, 2)
     manifest: dict[str, Any] = {
         "course": args.course,
         "session": session_name,
@@ -484,7 +510,7 @@ def _record_single_session(
         "stop_reason": stop_reason,
         "speed_hint": float(args.speed),
         "effective_speed": round(effective_speed, 3),
-        "lecture_captured_sec": lecture_captured_sec,
+        "lecture_captured_sec": lecture_captured_sec_rounded,
         "player_config": player_config,
         "capture_backend": active_backend,
         "visual_mode": health.visual_mode,
@@ -685,10 +711,13 @@ def _run_parallel_queue(
                 cmd.extend(["--stop-file", str(stop_file)])
             return cmd
 
-        procs = [
-            subprocess.Popen(build_child_cmd(worker_targets[i]["id"], selected_sinks[i].keyword, buckets[i]))
-            for i in range(n_workers)
-        ]
+        procs = []
+        for i in range(n_workers):
+            if i > 0:
+                time.sleep(4.0)
+            procs.append(
+                subprocess.Popen(build_child_cmd(worker_targets[i]["id"], selected_sinks[i].keyword, buckets[i]))
+            )
         rcs = [p.wait() for p in procs]
         print(f"[INFO] [PARALLEL-{n_workers}] Workers exited: {rcs}", flush=True)
 
@@ -884,6 +913,8 @@ def cmd_record(args: argparse.Namespace) -> int:
                 "results": [],
             }
             from_start = True if args.from_start is None else bool(args.from_start)
+            if not spawned_headless:
+                cdp.wait_for_videos(timeout=35.0, require_ready=False, wait_hdu_ui=True)
             for s_num in session_nums:
                 if stop_file and stop_file.exists():
                     print("[INFO] stop_file detected; stopping queue before next session.", flush=True)
@@ -898,7 +929,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     continue
                 print(f"\n[QUEUE] Switching to session {s_name}...", flush=True)
                 try:
-                    sel = cdp.select_hdu_session(s_num, wait_seconds=20.0)
+                    sel = cdp.select_hdu_session(s_num, wait_seconds=25.0)
                     print(f"[QUEUE] Selected {s_name}: {sel}", flush=True)
                 except Exception as exc:
                     print(f"[ERROR] Failed to select {s_name}: {exc}", flush=True)

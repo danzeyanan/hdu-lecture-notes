@@ -1453,7 +1453,9 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
                 self.assertTrue(sel["changed"])
                 after = cdp.list_hdu_sessions()
                 self.assertTrue(after[1]["selected"])
-                print("[PASS] Test 12 delayed sidebar polling succeeded")
+                with self.assertRaises(ValueError):
+                    cdp.select_hdu_session(99, wait_seconds=1.5)
+                print("[PASS] Test 12 delayed sidebar polling + missing-session error succeeded")
             finally:
                 cdp.close()
         finally:

@@ -2,6 +2,14 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.3.1] - 2026-12-29
+### Fixed
+- **Verified session switching** in `CDPClient.select_hdu_session()`: uses trusted CDP `click_xy`, polls for `.header-left`/URL change plus loaded `<video>` (`readyState >= 2`, `duration > 0`), retries once after `min(8s, wait/2)`, and raises `RuntimeError` instead of silently returning `duration: 0.0`.
+- **Dual-video ready gate**: `CDPClient.wait_for_videos(..., min_videos=2)` waits for both PPT & classroom `<video>` streams (`videoWidth > 0`) when `--layout 双屏` is selected so slow cold loads stop capturing loading spinners or missing PPT panes.
+- **Staggered parallel launch**: `_run_parallel_queue()` staggers worker subprocess startup by `4.0s` each, and non-spawned workers wait for HDU hydration before clicking sidebar session items.
+- **Course card polling**: `open_hdu_course_play_center()` polls `#/home` for up to `15s` before failing while Vue cards finish hydrating.
+- **Cloud-resume `from_start` guard & bounded delta tracking**: re-seeks all `<video>` elements to `0` if HDU cloud watch progress jumps past `15s` right after auto-play, and accumulates bounded per-step lecture time (`0 <= delta <= 25s`) so resume jumps cannot trigger premature `--max-lecture-minutes` exits.
+
 ## [2.3.0] - 2026-12-29
 ### Added
 - Generalized `--parallel N` (1..8, automatically clamped to available active virtual audio sinks and pending sessions).
