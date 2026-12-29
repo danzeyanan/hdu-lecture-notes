@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hdu-lecture-notes"
+version = "2.2.0"
+description = "Compliant silent background lecture capture, dual-sink 4x parallel recording, PPT dedup & blackboard chalk enhancement for HDU Smart Classroom."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "PyAudioWPatch>=0.2.12",
+    "pycaw>=20240210",
+    "comtypes>=1.4.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+    "psutil>=5.9.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/danzeyanan/hdu-lecture-notes"
+Repository = "https://github.com/danzeyanan/hdu-lecture-notes"
+
+[project.scripts]
+hdu-capture = "hdu_capture:main"
+
+[tool.setuptools]
+py-modules = ["hdu_capture"]
+packages = ["audio", "browser", "vision"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120

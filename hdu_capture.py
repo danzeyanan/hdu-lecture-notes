@@ -60,6 +60,7 @@ from vision.win32_capture import (
 )
 
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
+__version__ = "2.2.0"
 
 
 def _pick_primary_video(videos: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -949,6 +950,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="HDU Smart Classroom background capture CLI.")
+    p.add_argument("--version", action="version", version=f"hdu-capture {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     pl = sub.add_parser("launch", help="Launch isolated Chromium for HDU Smart Classroom.")

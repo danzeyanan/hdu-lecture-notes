@@ -72,6 +72,13 @@ REAL_SHOTS_DIR = Path(_REAL_SHOTS_ENV) if _REAL_SHOTS_ENV else None
 # Empirically measured full PPT pane in the 1024x969 HDU player screenshots
 ENLARGED_PPT_BOX = (94, 367, 497, 669)
 TEST_OUT_DIR = PROJECT_ROOT / "tests" / "_artifacts"
+_IS_CI = os.environ.get("CI", "").lower() in ("1", "true", "yes") or sys.platform != "win32"
+_KEEP_ARTIFACTS = os.environ.get("HDU_KEEP_TEST_ARTIFACTS", "").strip() == "1"
+
+
+def _cleanup_path(path: Path) -> None:
+    if not _KEEP_ARTIFACTS and path.exists():
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def _make_synthetic_slide(title: str, lines: list[str], seed: int = 0) -> Image.Image:
@@ -302,6 +309,10 @@ class PipelineTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         TEST_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _cleanup_path(TEST_OUT_DIR)
+
     def test_01_slide_dedup_real_hdu_screenshots(self) -> None:
         s46 = _load_real_ppt("final_step_46.png")
         s75 = _load_real_ppt("final_step_75.png")
@@ -407,6 +418,7 @@ class PipelineTests(unittest.TestCase):
             self.assertGreaterEqual(sh.height, 600)
         print(f"[PASS] Test 2: bb contrast {raw_std:.1f} -> {enh_std:.1f}, sheet={sheets[0]} ({sh.size})")
 
+    @unittest.skipIf(_IS_CI, "Requires local Windows Chrome + virtual audio loopback sinks")
     def test_03_end_to_end_occluded_cdp_virtual_loopback(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="hdu_e2e_", dir=str(TEST_OUT_DIR)))
         prof_dir = tmp_dir / "profile"
@@ -541,7 +553,9 @@ class PipelineTests(unittest.TestCase):
             _kill_process_tree(proc.pid, proc)
             httpd.shutdown()
             httpd.server_close()
+            _cleanup_path(tmp_dir)
 
+    @unittest.skipIf(_IS_CI, "Requires local Windows Chrome + virtual audio loopback sinks")
     def test_04_headless_cdp_virtual_loopback_and_player_ui(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="hdu_headless_", dir=str(TEST_OUT_DIR)))
         prof_dir = tmp_dir / "profile"
@@ -711,6 +725,7 @@ class PipelineTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+            _cleanup_path(tmp_dir)
 
     def test_05_blackboard_adaptive_roi_and_temporal_median_erases_lecturer(self) -> None:
         w, h = 640, 360
@@ -768,12 +783,13 @@ class PipelineTests(unittest.TestCase):
         )
 
     def test_06_own_browser_sink_reuse_and_zero_pycaw_warnings(self) -> None:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            sinks = loopback_recorder.list_virtual_sinks()
-        com_warns = [w for w in caught if "COMError" in str(w.message)]
-        self.assertEqual(len(com_warns), 0, f"Unexpected COMError warnings: {[str(w.message) for w in com_warns]}")
-        self.assertGreaterEqual(len(sinks), 1)
+        if not _IS_CI:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                sinks = loopback_recorder.list_virtual_sinks()
+            com_warns = [w for w in caught if "COMError" in str(w.message)]
+            self.assertEqual(len(com_warns), 0, f"Unexpected COMError warnings: {[str(w.message) for w in com_warns]}")
+            self.assertGreaterEqual(len(sinks), 1)
 
         fake_sinks = [
             loopback_recorder.VirtualSinkInfo(
@@ -802,6 +818,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(parse_session_list("37,38,39"), [37, 38, 39])
         self.assertEqual(parse_session_list("01,3-5,3"), [1, 3, 4, 5])
         self.assertEqual(parse_session_list("10-8"), [10, 9, 8])
+        if _IS_CI:
+            print("[PASS] Test 7 parser assertions verified (CI skips headless Chrome UI)")
+            return
 
         html = """<!doctype html><html><head><meta charset="utf-8"><title>HDU_QUEUE_MOCK</title></head>
 <body>
@@ -877,7 +896,9 @@ class PipelineTests(unittest.TestCase):
             _kill_process_tree(proc.pid, proc)
             httpd.shutdown()
             httpd.server_close()
+            _cleanup_path(tmp_prof)
 
+    @unittest.skipIf(_IS_CI, "Requires local Windows Chrome + dual virtual audio loopback sinks")
     def test_08_dual_virtual_sink_concurrent_headless_windows(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="hdu_dual_", dir=str(TEST_OUT_DIR)))
         prof_dir = tmp_dir / "profile"
@@ -1090,6 +1111,7 @@ finally:
             httpd.server_close()
             stray = _find_profile_browser_procs(prof_dir)
             self.assertEqual(len(stray), 0, f"Stray dual-test Chrome procs: {[p.pid for p in stray]}")
+            _cleanup_path(tmp_dir)
 
     def test_09_ptz_pan_gate_and_smart_screen_filter(self) -> None:
         w, h = 640, 360
@@ -1146,6 +1168,7 @@ finally:
         self.assertEqual(len(tr_scr.finalize()), 0, "Smart-screen frames should not emit blackboard snapshots")
         print("[PASS] Test 9 PTZ pan gate + smart-screen filter verified")
 
+    @unittest.skipIf(_IS_CI, "Requires local Windows Chrome + dual virtual audio loopback sinks")
     def test_10_cli_parallel_2_queue_e2e(self) -> None:
         tmp_dir = Path(tempfile.mkdtemp(prefix="hdu_par2_", dir=str(TEST_OUT_DIR)))
         prof_dir = tmp_dir / "profile"
@@ -1292,6 +1315,7 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
         finally:
             httpd.shutdown()
             httpd.server_close()
+            _cleanup_path(tmp_dir)
 
 
 if __name__ == "__main__":

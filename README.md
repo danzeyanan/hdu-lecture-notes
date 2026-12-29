@@ -1,5 +1,7 @@
 # hdu-lecture-notes
 
+[![CI](https://github.com/danzeyanan/hdu-lecture-notes/actions/workflows/ci.yml/badge.svg)](https://github.com/danzeyanan/hdu-lecture-notes/actions/workflows/ci.yml)
+
 面向 **杭州电子科技大学智慧课堂（`course.hdu.edu.cn`）** 的 Windows 11 合规后台静默录课、PPT 双门控去重、黑板粉笔增强与双声卡 **`~4×` 并发采集**工具链。
 
 - **耳机零外漏 / 零串音**：通过隔离 Chromium + 零依赖 stdlib WebSocket CDP `setSinkId`，把播放音频定向路由到本机静默虚拟声卡（`Steam Streaming Speakers` / `网易虚拟音频设备`），不改任何 Windows 系统音频设置。
@@ -105,6 +107,11 @@ vision/contact_sheet.py     # 3x2 / 2x2 原尺寸时间戳联系图拼接
 tests/test_pipeline.py      # 10 项自动化单元与端到端测试
 skill/hdu-lecture-notes/    # 配套 Agent Skill 规范与速查手册
 ```
+
+## 工程规范与变更记录
+
+- 贡献规范与合规红线：[AGENTS.md](AGENTS.md)
+- 版本变更记录：[CHANGELOG.md](CHANGELOG.md)
 
 ## License
 
