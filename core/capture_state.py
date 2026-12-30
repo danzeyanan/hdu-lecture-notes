@@ -480,7 +480,45 @@ def evaluate_capture_status(
         }
 
     if stop_reason == "video_ended":
-        if any(f in flags for f in ("visual_fallback_v3", "silence_alert_legacy", "audio_near_silent_entire_file")) or mid_silence:
+        # Unified audio coverage & sample completeness check (P0-A)
+        media_timing = manifest.get("media_timing") or {}
+        tl = build_timeline(manifest)
+        tl_dur = float(tl.get("duration") or 0.0)
+        tl_cov = tl.get("coverage") or {}
+        audio_cov = float(tl_cov.get("audio_coverage_ratio") if tl_cov.get("audio_coverage_ratio") is not None else tl_cov.get("coverage_ratio") or 0.0)
+        covered_s = float(tl_cov.get("covered_lecture_sec") or 0.0)
+        shortfall_s = max(0.0, tl_dur - covered_s) if tl_dur > 0.0 else 0.0
+
+        exp_samples = int(media_timing.get("audio_samples_expected") or audio.get("expected_samples") or 0)
+        got_samples = int(media_timing.get("audio_samples_received") or audio.get("received_samples") or 0)
+        samples_incomplete = bool(exp_samples > 0 and got_samples < exp_samples)
+        if samples_incomplete:
+            flags.append(f"audio_samples_incomplete:{got_samples}/{exp_samples}")
+
+        mp3_dur = float(media_timing.get("mp3_duration_s") or audio_sec or 0.0)
+        target_dur = float(media_timing.get("target_duration_s") or tl_dur or 0.0)
+        if target_dur > 0.0 and mp3_dur > 0.0 and (target_dur - mp3_dur) > 1.0:
+            shortfall_s = max(shortfall_s, target_dur - mp3_dur)
+            audio_cov = min(audio_cov, round(max(0.0, mp3_dur / target_dur), 4))
+
+        if shortfall_s > 1.0 and tl_dur > 0.0:
+            if audio_cov < 0.90:
+                flags.append(f"audio_coverage_partial:{audio_cov:.2f}")
+                return {
+                    "capture_status": "partial",
+                    "audio_ok": audio_ok,
+                    "review_flags": flags,
+                    "exit_code": 0,
+                }
+            flags.append(f"audio_coverage_gap:{shortfall_s:.1f}s")
+            return {
+                "capture_status": "review",
+                "audio_ok": audio_ok,
+                "review_flags": flags,
+                "exit_code": 0,
+            }
+
+        if any(f in flags for f in ("visual_fallback_v3", "silence_alert_legacy", "audio_near_silent_entire_file")) or mid_silence or samples_incomplete:
             return {
                 "capture_status": "review",
                 "audio_ok": audio_ok,
@@ -551,9 +589,35 @@ class VersionedRunStore:
         manifest_rel: str | None = None,
         force: bool = False,
     ) -> bool:
-        """Atomically update `current.json` without ever clobbering a healthier existing run."""
-        s_dir = Path(session_dir)
+        """Atomically update `current.json` without ever clobbering a healthier versioned or legacy run."""
+        s_dir = Path(session_dir).resolve()
         ptr_path = s_dir / "current.json"
+        rel = (manifest_rel or f"runs/{run_id}/manifest.json").replace("\\", "/")
+        target_manifest = (s_dir / rel).resolve()
+        if not target_manifest.is_relative_to(s_dir) or not target_manifest.is_file():
+            return False
+
+        # Verify all referenced artifacts exist before switching pointer for non-failed runs
+        if not force and capture_status in ("complete", "review", "partial"):
+            try:
+                t_data = json.loads(target_manifest.read_text(encoding="utf-8-sig"))
+                a_rel = str((t_data.get("audio") or {}).get("out_mp3_path") or "audio.mp3")
+                a_path, _ = resolve_session_relpath(target_manifest.parent, a_rel)
+                if a_path is None or not a_path.is_file():
+                    return False
+                for sl in t_data.get("slides") or []:
+                    sp, _ = resolve_session_relpath(target_manifest.parent, str(sl.get("path") or ""))
+                    if sp is None or not sp.is_file():
+                        return False
+                for sh_list in (t_data.get("sheets") or {}).values():
+                    if isinstance(sh_list, list):
+                        for shp in sh_list:
+                            sr, _ = resolve_session_relpath(target_manifest.parent, str(shp or ""))
+                            if sr is None or not sr.is_file():
+                                return False
+            except Exception:
+                return False
+
         new_rank = STATUS_RANK.get(capture_status, 0)
         if not force and ptr_path.is_file():
             try:
@@ -563,13 +627,22 @@ class VersionedRunStore:
                     return False
             except Exception:
                 pass
-        rel = manifest_rel or f"runs/{run_id}/manifest.json"
+        elif not force and (s_dir / "manifest.json").is_file():
+            # Protect healthy legacy flat session against demotion by failed/partial versioned run
+            try:
+                leg_data = json.loads((s_dir / "manifest.json").read_text(encoding="utf-8-sig"))
+                leg_status = evaluate_capture_status(leg_data, s_dir)["capture_status"]
+                if new_rank < STATUS_RANK.get(leg_status, 0):
+                    return False
+            except Exception:
+                pass
+
         VersionedRunStore.atomic_write_json(
             ptr_path,
             {
                 "run_id": run_id,
                 "capture_status": capture_status,
-                "manifest_path": rel.replace("\\", "/"),
+                "manifest_path": rel,
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             },
         )

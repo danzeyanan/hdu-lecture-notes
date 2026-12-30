@@ -1,9 +1,11 @@
-"""Unified CLI for HDU Smart Classroom background lecture capture & offline review.
+"""Unified CLI for HDU Smart Classroom lecture capture, direct MP4 ingest & offline review.
 
 Subcommands:
   launch      Open isolated 1920x1080 Chrome/Edge with occlusion-disable flags & CDP port.
   handoff     Close headed Chrome gracefully & relaunch its play-center URL in headless mode.
-  record      Silently capture virtual-sink audio (MP3) + PPT/blackboard PNGs (single or queue).
+  fetch       Read lecture MP4 byte ranges or fetch full streams from the logged-in player.
+  ingest      Process authorized local PPT/teacher MP4 files natively (no browser needed).
+  record      Fallback silent virtual-sink audio (MP3) + background PPT/BB capture.
   sheets      Rebuild 3x2 contact sheets from an existing session folder.
   status      Inspect virtual audio sinks, running CDP browser telemetry, and recent sessions.
   audit       Offline read-only course health audit (pure stdlib + optional ffprobe/ffmpeg).
@@ -11,8 +13,7 @@ Subcommands:
   read-plan   Build audio windowing & representative slide reading plan (pure stdlib).
   check-notes Validate notes, evidence.jsonl, read plans, links & claim strength (pure stdlib).
 
-Strict compliance:
-- Zero network/stream sniffing, zero .mp4 downloading, zero Windows OS audio setting changes.
+Recording leaves Windows audio settings unchanged.
 """
 
 from __future__ import annotations
@@ -45,7 +46,20 @@ from core.timeline import build_timeline, format_mmss, generate_review_html, loa
 DEFAULT_CDP_PORT = 9229
 DEFAULT_PROFILE_DIR = PROJECT_ROOT / "browser_profile"
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "2.4.0"
+__version__ = "3.2.0"
+
+
+def _sanitize_url_for_log(raw_url: str) -> str:
+    """Strip query strings and tokens before printing any URL to logs."""
+    try:
+        from urllib.parse import urlsplit
+
+        p = urlsplit(str(raw_url or ""))
+        frag = p.fragment.split("?", 1)[0] if p.fragment else ""
+        base = f"{p.scheme}://{p.netloc}{p.path}" if p.netloc else p.path
+        return f"{base}#{frag}" if frag else base
+    except Exception:
+        return "<url>"
 
 
 def _is_session_completed(session_dir: Path) -> bool:
@@ -81,6 +95,18 @@ def _pick_primary_video(videos: list[dict[str, Any]]) -> dict[str, Any] | None:
     if playing:
         return max(playing, key=lambda v: v.get("duration", 0))
     return max(videos, key=lambda v: v.get("duration", 0))
+
+
+def _sanitize_select_info(sel: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip query strings from URLs before logging select_hdu_session output."""
+    if not isinstance(sel, dict):
+        return {}
+    clean = dict(sel)
+    for k in ("beforeUrl", "url", "afterUrl"):
+        val = clean.get(k)
+        if isinstance(val, str) and "?" in val:
+            clean[k] = val.split("?", 1)[0] + "?<redacted>"
+    return clean
 
 
 def _relpath_str(path: Path | str, base_dir: Path) -> str:
@@ -160,14 +186,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
     print(f"Target silent virtual sink: {sink.sink_label} (idle={sink.idle}, peak={sink.peak:.4f})", flush=True)
     print("\n下一步操作指引：", flush=True)
     if args.headless:
-        print("  1. 无窗口隐形模式已启动，record 将自动使用 CDP 截屏（无最小化问题）。", flush=True)
-        print("  2. 若尚未登录，请先不带 --headless 启动完成一次手机钉钉扫码。", flush=True)
+        print("  1. 已启动无窗口模式。确认项目浏览器的登录状态后可运行 fetch 或 record。", flush=True)
+        print("  2. 登录失效时，用可见窗口按页面提示完成验证。", flush=True)
     else:
-        print("  1. 首次使用请在弹出的专用浏览器中用手机钉钉扫码登录杭电智慧课堂。", flush=True)
-        print("  2. 打开要复习的课程节次：声道选「教师1」，画面布局选「双屏」（PPT 与教室黑板并排）。", flush=True)
-        print("  3. 倍速默认选「2.0x」（快语速/重口音/混响大的老师改选「1.5x」，勿用 1.6x）。", flush=True)
-        print("  4. 保持该窗口放在其他软件后面即可——请勿点右上角最小化「—」（或登录过后改用 --headless）。", flush=True)
-    print("  5. 准备好后运行 record 子命令（默认 --capture-backend auto）开始静默后台录制。", flush=True)
+        print("  1. 优先沿用专用浏览器的登录状态。需要验证时按页面提示操作。", flush=True)
+        print("  2. 在课程首页用 fetch --auto-open-course 指定课程和节次，或先打开对应播放页。", flush=True)
+        print("  3. 如需录制播放过程，record 默认使用教师1、双屏、2.0x，可按实际播放情况调整。", flush=True)
+        print("  4. 使用可见窗口截图录制时保持窗口展开，后台运行可用 --handoff-headless。", flush=True)
+    print("  通过 fetch --help 查看 MP4 采集选项，或通过 record --help 查看录制选项。", flush=True)
     if args.wait:
         print(f"[INFO] Waiting for browser process (pid={proc.pid}) to stay alive...", flush=True)
         try:
@@ -746,7 +772,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         no_sandbox=args.no_sandbox,
     )
     print(f"Handed off to headless {args.browser} (pid={proc.pid}, cdp_port={args.port})", flush=True)
-    print(f"Active URL: {active_url}", flush=True)
+    print(f"Active URL: {_sanitize_url_for_log(active_url)}", flush=True)
     if args.wait:
         print(f"[INFO] Waiting for headless browser process (pid={proc.pid})...", flush=True)
         try:
@@ -837,7 +863,7 @@ def _run_parallel_queue(
             )
             spawned_headless = True
             print(
-                f"[INFO] [PARALLEL-{n_workers}] Headless browser ready (pid={proc.pid}, port={args.port}, url={active_url[:90]})",
+                f"[INFO] [PARALLEL-{n_workers}] Headless browser ready (pid={proc.pid}, port={args.port}, url={_sanitize_url_for_log(active_url)})",
                 flush=True,
             )
         else:
@@ -1090,7 +1116,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         )
         spawned_headless = True
         print(
-            f"[INFO] Headless browser ready (pid={proc.pid}, port={args.port}, url={active_url[:100]})",
+            f"[INFO] Headless browser ready (pid={proc.pid}, port={args.port}, url={_sanitize_url_for_log(active_url)})",
             flush=True,
         )
 
@@ -1153,7 +1179,7 @@ def cmd_record(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 sel = cdp.select_hdu_session(int(policy["session_num"]), wait_seconds=35.0)
-                print(f"[INFO] Selected session: {sel}", flush=True)
+                print(f"[INFO] Selected session: {_sanitize_select_info(sel)}", flush=True)
 
             manifest = _record_single_session(
                 args=args,
@@ -1211,7 +1237,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             print(f"\n[QUEUE] Switching to session {s_name}...", flush=True)
             try:
                 sel = cdp.select_hdu_session(s_num, wait_seconds=35.0)
-                print(f"[QUEUE] Selected {s_name}: {sel}", flush=True)
+                print(f"[QUEUE] Selected {s_name}: {_sanitize_select_info(sel)}", flush=True)
             except Exception as exc:
                 had_failure = True
                 print(f"[ERROR] Failed to select {s_name}: {exc}", flush=True)
@@ -1286,6 +1312,619 @@ def cmd_record(args: argparse.Namespace) -> int:
                 proc.wait(timeout=3.0)
             except Exception:
                 pass
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    from core.video_ingest import ingest_lecture_videos
+
+    ppt_video = Path(args.ppt_video) if args.ppt_video else None
+    teacher_video = Path(args.teacher_video) if args.teacher_video else None
+    videos = [Path(v) for v in (args.video or [])]
+    if ppt_video is None and teacher_video is None and not videos:
+        print("[ERROR] Must supply --ppt-video, --teacher-video, or --video.", file=sys.stderr)
+        return 2
+
+    out_root = Path(args.out_root) if args.out_root else SESSIONS_DIR
+    session_dir = Path(args.session_dir) if args.session_dir else (out_root / args.course / args.session)
+
+    manifest = ingest_lecture_videos(
+        course=args.course,
+        session_name=args.session,
+        session_dir=session_dir,
+        ppt_video=ppt_video,
+        teacher_video=teacher_video,
+        videos=videos or None,
+        fps=float(args.fps),
+        bb_fps=float(args.bb_fps),
+        audio_source=args.audio_source,
+        audio_bitrate=args.audio_bitrate,
+        trim_ppt_margins_flag=bool(args.trim_ppt_margins),
+        no_blackboard=bool(args.no_blackboard),
+        max_lecture_minutes=float(args.max_lecture_minutes),
+        capture_backend="video_ingest",
+        run_id=str(getattr(args, "run_id", "") or "") or None,
+        legacy_flat=bool(args.legacy_flat),
+        videos_kept=not bool(args.delete_source_videos),
+    )
+
+    rc = int(manifest.get("exit_code", 0))
+    if args.delete_source_videos and rc == 0:
+        for p in ([ppt_video, teacher_video] + videos):
+            if p is not None and p.is_file():
+                try:
+                    p.unlink()
+                    print(f"[INFO] Deleted source video: {p.name}", flush=True)
+                except OSError as exc:
+                    print(f"[WARN] Could not delete source video {p.name}: {exc}", flush=True)
+    return rc
+
+
+def _fetch_single_session(
+    args: argparse.Namespace,
+    cdp,
+    session_name: str,
+    session_dir: Path,
+    run_id: str,
+) -> dict[str, Any]:
+    """Download authorized MP4 stream(s) from the active player tab, ingest, and clean up temp MP4s."""
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from core.video_ingest import download_media_file, ingest_lecture_videos
+
+    use_versioned = not bool(getattr(args, "legacy_flat", False))
+    keep_videos = bool(getattr(args, "keep_videos", False))
+
+    req_videos = 2 if args.layout == "双屏" else 1
+    vid_ok = cdp.wait_for_videos(timeout=35.0, require_ready=False, wait_hdu_ui=False, min_videos=req_videos)
+    if not vid_ok and req_videos >= 2:
+        vid_ok = cdp.wait_for_videos(timeout=5.0, require_ready=False, wait_hdu_ui=False, min_videos=1)
+    if not vid_ok:
+        err_payload = {
+            "run_id": run_id,
+            "session": session_name,
+            "attempt_status": "failed",
+            "capture_status": "failed",
+            "stop_reason": "video_not_ready",
+            "audio_ok": False,
+            "exit_code": 1,
+        }
+        attempt_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        VersionedRunStore.atomic_write_json(attempt_dir / "attempt.json", err_payload)
+        print(f"[ERROR] [{session_name}] No ready <video> element found.", flush=True)
+        return err_payload
+
+    if args.auto_config:
+        cfg = cdp.configure_hdu_player(
+            speed=None,
+            channel=args.channel,
+            layout=args.layout,
+            from_start=False,
+        )
+        print(f"[INFO] [{session_name}] Player config: {cfg}", flush=True)
+        if cfg.get("layoutClicked") or cfg.get("fluentDisabled"):
+            time.sleep(1.0)
+
+    # Keep playback paused before inspecting sources
+    try:
+        cdp.set_playback_state(False)
+    except Exception:
+        pass
+
+    media = cdp.get_media_sources()
+    raw_videos = media.get("videos") or []
+    seen_srcs: set[str] = set()
+    unique_videos: list[dict[str, Any]] = []
+    for v in raw_videos:
+        src = str(v.get("src") or "").strip()
+        if not src or src in seen_srcs:
+            continue
+        seen_srcs.add(src)
+        unique_videos.append(v)
+
+    invalid = [
+        v for v in unique_videos
+        if v.get("isBlob") or v.get("isHls") or not str(v.get("src") or "").startswith(("http://", "https://"))
+    ]
+    if not unique_videos or invalid:
+        reason = "no_video_src" if not unique_videos else "non_direct_mp4_stream"
+        err_payload = {
+            "run_id": run_id,
+            "session": session_name,
+            "attempt_status": "failed",
+            "capture_status": "failed",
+            "stop_reason": reason,
+            "audio_ok": False,
+            "exit_code": 1,
+            "stream_count": len(unique_videos),
+        }
+        attempt_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        VersionedRunStore.atomic_write_json(attempt_dir / "attempt.json", err_payload)
+        print(
+            f"[ERROR] [{session_name}] Stream is not a direct MP4 URL ({reason}); "
+            "fall back to `hdu_capture.py record` for this session.",
+            flush=True,
+        )
+        return err_payload
+
+    # Cap at 2 streams (PPT + teacher) and verify course header when on HDU
+    selected_videos = unique_videos[:2]
+    urls = [str(v["src"]) for v in selected_videos]
+    page_origin = str(media.get("origin") or "")
+    header_txt = str(media.get("header") or "").strip()
+    if (
+        "course.hdu.edu.cn" in page_origin
+        and not bool(getattr(args, "current_page", False))
+        and header_txt
+        and args.course not in header_txt
+    ):
+        err_payload = {
+            "run_id": run_id,
+            "session": session_name,
+            "attempt_status": "failed",
+            "capture_status": "failed",
+            "stop_reason": "course_mismatch",
+            "audio_ok": False,
+            "exit_code": 1,
+        }
+        attempt_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        VersionedRunStore.atomic_write_json(attempt_dir / "attempt.json", err_payload)
+        print(f"[ERROR] [{session_name}] Active course header does not match '{args.course}'.", flush=True)
+        return err_payload
+
+    referer = (page_origin or "https://course.hdu.edu.cn/").rstrip("/") + "/"
+    ua = str(media.get("userAgent") or "Mozilla/5.0")
+    # Build per-URL headers strictly isolated by origin (never concatenate cookies across hosts!)
+    headers_by_url: dict[str, dict[str, str]] = {}
+    for u_item in urls:
+        uh: dict[str, str] = {"User-Agent": ua, "Referer": referer}
+        c_val = ""
+        if hasattr(cdp, "get_cookies_for_url"):
+            c_val = cdp.get_cookies_for_url(u_item)
+        elif hasattr(cdp, "get_cookie_header"):
+            c_val = cdp.get_cookie_header([u_item])
+        if c_val:
+            uh["Cookie"] = c_val
+        headers_by_url[u_item] = uh
+    headers = headers_by_url[urls[0]] if len(urls) == 1 else headers_by_url
+
+    tmp_dir = session_dir / f".tmp_fetch_{run_id}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    downloaded_paths: list[Path] = []
+    stream_mode = str(getattr(args, "stream_mode", "sparse") or "sparse").lower()
+    dl_workers = max(1, int(getattr(args, "download_workers", 2)))
+    ppt_interval_s = max(0.5, float(getattr(args, "ppt_interval", 6.0)))
+    max_bb_frames = max(0, int(getattr(args, "max_bb_frames", 75)))
+
+    try:
+        # Mode 1: zero-redundancy HTTP multipart/byteranges MP4 unpacking (default)
+        if stream_mode == "sparse" and not keep_videos:
+            from core.mp4_sparse import SparseUnsupportedError, ingest_sparse_streams
+
+            try:
+                return ingest_sparse_streams(
+                    course=args.course,
+                    session_name=session_name,
+                    session_dir=session_dir,
+                    stream_urls=urls,
+                    headers=headers_by_url,
+                    ppt_interval_s=ppt_interval_s,
+                    max_bb_frames=max_bb_frames,
+                    audio_source=args.audio_source,
+                    audio_bitrate=args.audio_bitrate,
+                    trim_ppt_margins_flag=bool(args.trim_ppt_margins),
+                    no_blackboard=bool(args.no_blackboard),
+                    max_lecture_minutes=float(args.max_lecture_minutes),
+                    workers=dl_workers,
+                    run_id=run_id,
+                    legacy_flat=not use_versioned,
+                )
+            except SparseUnsupportedError as exc:
+                print(
+                    f"[WARN] [{session_name}] Sparse multi-range unavailable ({exc}); "
+                    "falling back to smart download.",
+                    flush=True,
+                )
+                stream_mode = "smart"
+
+        # Mode 2: smart / ppt-only (use visual classification when moov is available, never size alone!)
+        skipped_teacher_url: str | None = None
+        selected_for_full = selected_videos
+        if stream_mode in ("smart", "ppt-only") and len(selected_videos) == 2 and not keep_videos:
+            from core.mp4_sparse import (
+                fetch_mp4_moov,
+                head_content_length,
+                parse_moov_tracks,
+                probe_sparse_audio_loudness,
+                probe_sparse_stream_role,
+            )
+
+            classified: list[tuple[float, int, dict[str, Any], dict[str, Any] | None]] = []
+            for v in selected_videos:
+                v_url = str(v["src"])
+                vh = headers_by_url[v_url]
+                sz = 0
+                sc = 0.0
+                parsed_tracks: dict[str, Any] | None = None
+                try:
+                    sz = head_content_length(v_url, vh, timeout=20.0)
+                    mv, _ = fetch_mp4_moov(v_url, vh, sz, timeout=25.0)
+                    parsed_tracks = parse_moov_tracks(mv)
+                    if parsed_tracks.get("video"):
+                        ri = probe_sparse_stream_role(v_url, parsed_tracks["video"], vh)
+                        sc = float(ri.get("ppt_score") or 0.0)
+                except Exception:
+                    sc = 0.0
+                classified.append((sc, -sz, v, parsed_tracks))
+
+            # If visual role scores differ meaningfully, trust visual PPT classification; else fallback to size
+            if any(c[0] > 0.0 for c in classified):
+                classified.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            else:
+                classified.sort(key=lambda item: item[1], reverse=True)
+
+            _, neg_ppt_sz, ppt_v, ppt_tracks = classified[0]
+            _, neg_tea_sz, tea_v, _ = classified[1]
+            ppt_sz = -neg_ppt_sz
+            tea_sz = -neg_tea_sz
+
+            if ppt_sz > 0 and tea_sz > 0:
+                if stream_mode == "ppt-only":
+                    selected_for_full = [ppt_v]
+                    print(
+                        f"[INFO] [{session_name}] ppt-only mode: selected PPT stream "
+                        f"({ppt_sz / 1048576.0:.1f} MiB), skipping {tea_sz / 1048576.0:.1f} MiB stream.",
+                        flush=True,
+                    )
+                else:
+                    ppt_has_speech = False
+                    try:
+                        if ppt_tracks and ppt_tracks.get("audio"):
+                            p_loud = probe_sparse_audio_loudness(
+                                str(ppt_v["src"]), ppt_tracks["audio"], headers_by_url[str(ppt_v["src"])], workers=min(2, dl_workers)
+                            )
+                            ppt_has_speech = bool(p_loud.get("has_speech"))
+                    except Exception:
+                        ppt_has_speech = False
+                    if ppt_has_speech:
+                        selected_for_full = [ppt_v]
+                        skipped_teacher_url = str(tea_v["src"])
+                        print(
+                            f"[INFO] [{session_name}] smart mode: PPT stream ({ppt_sz / 1048576.0:.1f} MiB) "
+                            f"has speech; skipping full download of {tea_sz / 1048576.0:.1f} MiB teacher stream.",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[INFO] [{session_name}] smart mode: PPT stream lacks confirmed speech; "
+                            "downloading both streams.",
+                            flush=True,
+                        )
+
+        print(
+            f"[INFO] [{session_name}] Downloading {len(selected_for_full)} stream(s) to temporary folder...",
+            flush=True,
+        )
+        targets = [
+            (str(v["src"]), tmp_dir / f"stream_{i}.mp4", f"stream_{i} ({v.get('videoWidth', 0)}x{v.get('videoHeight', 0)})")
+            for i, v in enumerate(selected_for_full)
+        ]
+        if len(targets) == 1:
+            u0, p0, lbl0 = targets[0]
+            download_media_file(
+                u0,
+                p0,
+                headers=headers_by_url[u0],
+                timeout=float(args.download_timeout),
+                label=lbl0,
+                connections=dl_workers,
+            )
+            downloaded_paths = [p0]
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futs = [
+                    pool.submit(
+                        download_media_file,
+                        u,
+                        p,
+                        headers=headers_by_url[u],
+                        timeout=float(args.download_timeout),
+                        label=lbl,
+                        connections=dl_workers,
+                    )
+                    for u, p, lbl in targets
+                ]
+                for fut in futs:
+                    fut.result()
+            downloaded_paths = [p for _, p, _ in targets]
+
+        effective_no_bb = bool(args.no_blackboard) or (stream_mode == "ppt-only")
+        manifest = ingest_lecture_videos(
+            course=args.course,
+            session_name=session_name,
+            session_dir=session_dir,
+            videos=downloaded_paths,
+            fps=float(args.fps),
+            bb_fps=float(args.bb_fps),
+            audio_source=args.audio_source,
+            audio_bitrate=args.audio_bitrate,
+            trim_ppt_margins_flag=bool(args.trim_ppt_margins),
+            no_blackboard=effective_no_bb or (skipped_teacher_url is not None),
+            max_lecture_minutes=float(args.max_lecture_minutes),
+            capture_backend="direct_mp4",
+            run_id=run_id,
+            legacy_flat=not use_versioned,
+            videos_kept=keep_videos,
+        )
+
+        # In smart mode, supplement blackboard keyframes sparsely from the skipped teacher stream
+        if skipped_teacher_url and not effective_no_bb and int(manifest.get("exit_code", 0)) == 0:
+            try:
+                from core.mp4_sparse import extract_sparse_blackboard_from_url
+                from core.video_ingest import _rebuild_sheets as _rebuild_v3_sheets
+
+                artifact_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+                bb_dir = artifact_dir / "blackboard"
+                flip_times = [float(s.get("t_start", 0.0)) for s in (manifest.get("slides") or [])[1:]]
+                max_dur = float(args.max_lecture_minutes) * 60.0 if float(args.max_lecture_minutes) > 0 else 0.0
+                bb_recs, bb_wire, bb_meta = extract_sparse_blackboard_from_url(
+                    skipped_teacher_url,
+                    headers_by_url[skipped_teacher_url],
+                    bb_dir,
+                    flip_times,
+                    max_bb_frames=max_bb_frames,
+                    workers=dl_workers,
+                    max_duration_s=max_dur,
+                )
+                if bb_recs:
+                    bb_dicts = []
+                    for b in bb_recs:
+                        d = b.to_dict()
+                        d["raw_path"] = _relpath_str(d["raw_path"], artifact_dir)
+                        d["enhanced_path"] = _relpath_str(d["enhanced_path"], artifact_dir)
+                        bb_dicts.append(d)
+                    manifest["blackboard"] = bb_dicts
+                    manifest["sheets"] = _rebuild_v3_sheets(artifact_dir, manifest)
+                    manifest.setdefault("source_media", {})["teacher"] = bb_meta
+                    manifest["source_media"]["sparse_bb_bytes"] = int(bb_wire)
+                    VersionedRunStore.atomic_write_json(artifact_dir / "manifest.json", manifest)
+                    print(
+                        f"[INFO] [{session_name}] Sparse blackboard added {len(bb_dicts)} frame(s) "
+                        f"({bb_wire / 1048576.0:.2f} MiB).",
+                        flush=True,
+                    )
+            except Exception as bb_exc:
+                print(f"[WARN] [{session_name}] Sparse blackboard skipped: {bb_exc}", flush=True)
+
+        if keep_videos and int(manifest.get("exit_code", 0)) == 0:
+            artifact_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+            videos_dir = artifact_dir / "videos"
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            for p in downloaded_paths:
+                if p.is_file():
+                    shutil.move(str(p), str(videos_dir / p.name))
+            print(f"[INFO] [{session_name}] Kept source MP4(s) in {videos_dir}", flush=True)
+
+        return manifest
+    except Exception as exc:
+        err_payload = {
+            "run_id": run_id,
+            "session": session_name,
+            "attempt_status": "failed",
+            "capture_status": "failed",
+            "stop_reason": f"fetch_error:{type(exc).__name__}",
+            "audio_ok": False,
+            "exit_code": 1,
+            "error": str(exc)[:300],
+        }
+        attempt_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        VersionedRunStore.atomic_write_json(attempt_dir / "attempt.json", err_payload)
+        print(f"[ERROR] [{session_name}] Fetch/ingest failed: {exc}", flush=True)
+        return err_payload
+    finally:
+        # Per-session cleanup: always delete temporary MP4 files immediately after finishing ("搞一个删一个")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            print(f"[INFO] [{session_name}] Cleaned temp download directory.", flush=True)
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    from browser.cdp_bridge import (
+        CDPClient,
+        close_cdp_browser,
+        find_page_target,
+        handoff_to_headless,
+        open_hdu_course_play_center,
+    )
+
+    if not args.session and not args.sessions:
+        print("[ERROR] Must specify either --session or --sessions.", file=sys.stderr)
+        return 2
+
+    session_nums = parse_session_list(args.sessions) if args.sessions else None
+    batch_run_id = str(getattr(args, "run_id", "") or VersionedRunStore.make_run_id())
+    stop_file = Path(args.stop_file) if args.stop_file else None
+    if stop_file and stop_file.exists():
+        stop_file.unlink()
+
+    prof_dir = Path(args.profile_dir) if args.profile_dir else DEFAULT_PROFILE_DIR
+    out_root = Path(args.out_root) if args.out_root else SESSIONS_DIR
+    play_url_override = ""
+
+    if args.auto_open_course and not args.headless_url and not args.target_id:
+        play_url_override = open_hdu_course_play_center(port=args.port, course_keyword=args.course)
+        print(f"[INFO] Auto-opened course '{args.course}' play-center URL.", flush=True)
+
+    spawned_headless = False
+    url_match = args.url_match
+    proc = None
+
+    if (args.handoff_headless or args.headless_url or play_url_override) and not args.target_id:
+        override = args.headless_url or play_url_override or None
+        if override:
+            url_match = ""
+        proc, active_url = handoff_to_headless(
+            port=args.port,
+            url_match=args.url_match,
+            browser=args.browser,
+            profile_dir=prof_dir,
+            window_size=(args.width, args.height),
+            url_override=override,
+            no_sandbox=args.no_sandbox,
+            mute_audio=True,
+        )
+        spawned_headless = True
+        print(
+            f"[INFO] Headless muted browser ready (pid={proc.pid}, port={args.port}, url={_sanitize_url_for_log(active_url)})",
+            flush=True,
+        )
+
+    print(
+        f"[INFO] Connecting CDP on port {args.port} (url_match='{url_match}', target_id='{args.target_id}')...",
+        flush=True,
+    )
+    target = find_page_target(
+        port=args.port,
+        url_match=url_match,
+        wait_seconds=15.0,
+        target_id=args.target_id,
+    )
+    cdp = CDPClient(target["webSocketDebuggerUrl"], timeout=12.0)
+    is_hdu_target = "course.hdu.edu.cn" in str(target.get("url") or "")
+
+    try:
+        cdp.enable_page()
+        cdp.install_silent_pause_hook()
+
+        if session_nums is None:
+            session_dir = Path(args.session_dir) if args.session_dir else (out_root / args.course / args.session)
+            policy = resolve_single_session_policy(
+                args.session,
+                is_hdu_target=is_hdu_target,
+                current_page=bool(getattr(args, "current_page", False)),
+                from_start_flag=False,
+            )
+            if policy["require_select"] and policy["session_num"] is not None:
+                print(
+                    f"[INFO] Verifying/selecting HDU session S{policy['session_num']:02d} (pass --current-page to skip)...",
+                    flush=True,
+                )
+                sel = cdp.select_hdu_session(int(policy["session_num"]), wait_seconds=35.0)
+                print(f"[INFO] Selected session: {_sanitize_select_info(sel)}", flush=True)
+
+            manifest = _fetch_single_session(
+                args=args,
+                cdp=cdp,
+                session_name=args.session,
+                session_dir=session_dir,
+                run_id=batch_run_id,
+            )
+            return int(manifest.get("exit_code", 0))
+
+        course_dir = out_root / args.course
+        course_dir.mkdir(parents=True, exist_ok=True)
+        queue_manifest_path = course_dir / "queue_manifest.json"
+        queue_data: dict[str, Any] = {
+            "course": args.course,
+            "run_id": batch_run_id,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "requested_sessions": session_nums,
+            "parallel_workers": 1,
+            "capture_backend": "direct_mp4",
+            "speed_hint": 1.0,
+            "results": [],
+        }
+        had_failure = False
+        if not spawned_headless:
+            cdp.wait_for_videos(timeout=35.0, require_ready=False, wait_hdu_ui=True)
+        for s_num in session_nums:
+            if stop_file and stop_file.exists():
+                print("[INFO] stop_file detected; stopping fetch queue before next session.", flush=True)
+                break
+            s_name = f"S{s_num:02d}"
+            s_dir = course_dir / s_name
+            if args.resume and _is_session_completed(s_dir):
+                print(f"[RESUME] Skipping already-completed session {s_name}.", flush=True)
+                queue_data["results"].append(
+                    {
+                        "session": s_name,
+                        "attempt_status": "skipped_existing",
+                        "status": "skipped_existing",
+                        "capture_status": "complete",
+                    }
+                )
+                VersionedRunStore.atomic_write_json(queue_manifest_path, queue_data)
+                continue
+
+            print(f"\n[FETCH] Selecting session {s_name}...", flush=True)
+            try:
+                sel = cdp.select_hdu_session(s_num, wait_seconds=35.0)
+                print(f"[FETCH] Selected {s_name}: {_sanitize_select_info(sel)}", flush=True)
+            except Exception as exc:
+                had_failure = True
+                print(f"[ERROR] Failed to select {s_name}: {exc}", flush=True)
+                s_dir.mkdir(parents=True, exist_ok=True)
+                err_payload = {
+                    "run_id": batch_run_id,
+                    "session": s_name,
+                    "status": "select_failed",
+                    "error": str(exc),
+                }
+                VersionedRunStore.atomic_write_json(s_dir / f"select_error_{batch_run_id}.json", err_payload)
+                VersionedRunStore.atomic_write_json(s_dir / "select_error.json", err_payload)
+                queue_data["results"].append(
+                    {
+                        "session": s_name,
+                        "attempt_status": "select_failed",
+                        "status": "select_failed",
+                        "capture_status": "failed",
+                        "error": str(exc),
+                    }
+                )
+                VersionedRunStore.atomic_write_json(queue_manifest_path, queue_data)
+                continue
+
+            manifest = _fetch_single_session(
+                args=args,
+                cdp=cdp,
+                session_name=s_name,
+                session_dir=s_dir,
+                run_id=batch_run_id,
+            )
+            exit_rc = int(manifest.get("exit_code", 0))
+            if exit_rc != 0:
+                had_failure = True
+            queue_data["results"].append(
+                {
+                    "session": s_name,
+                    "attempt_status": "recorded" if exit_rc == 0 else "failed",
+                    "status": "ok" if exit_rc == 0 else "failed",
+                    "capture_status": manifest.get("capture_status"),
+                    "stop_reason": manifest.get("stop_reason"),
+                    "visual_mode": manifest.get("visual_mode"),
+                    "effective_speed": 1.0,
+                    "lecture_captured_sec": manifest.get("lecture_captured_sec", 0.0),
+                    "audio_sec": manifest.get("audio", {}).get("audio_sec", 0.0) if isinstance(manifest.get("audio"), dict) else 0.0,
+                    "slides": len(manifest.get("slides", [])) if isinstance(manifest.get("slides"), list) else 0,
+                    "blackboard": len(manifest.get("blackboard", [])) if isinstance(manifest.get("blackboard"), list) else 0,
+                }
+            )
+            VersionedRunStore.atomic_write_json(queue_manifest_path, queue_data)
+        print(f"\n=== Fetch Queue Manifest saved: {queue_manifest_path} ===", flush=True)
+        return 1 if had_failure else 0
+    finally:
+        cdp.close()
+        if spawned_headless and not args.keep_browser:
+            print("[INFO] Closing spawned headless browser cleanly...", flush=True)
+            close_cdp_browser(port=args.port, profile_dir=prof_dir, wait_seconds=8.0)
+            if proc is not None:
+                try:
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
 
 
 def cmd_sheets(args: argparse.Namespace) -> int:
@@ -1491,7 +2130,78 @@ def build_parser() -> argparse.ArgumentParser:
     ph.add_argument("--wait", action="store_true", help="Keep launcher alive until headless browser exits")
     ph.set_defaults(func=cmd_handoff)
 
-    pr = sub.add_parser("record", help="Record silent virtual-sink audio + background PPT/BB.")
+    pi = sub.add_parser("ingest", help="Process authorized local PPT/teacher MP4 files natively (no browser needed).")
+    pi.add_argument("--course", required=True)
+    pi.add_argument("--session", required=True, help="Session ID (e.g. S01)")
+    pi.add_argument("--ppt-video", default="", help="Path to native PPT MP4 stream")
+    pi.add_argument("--teacher-video", default="", help="Path to teacher/chalkboard MP4 stream")
+    pi.add_argument("--video", action="append", default=[], help="Auto-classified MP4 path (specify 1 or 2 times)")
+    pi.add_argument("--out-root", default="", help="Optional root output directory (defaults to ./sessions)")
+    pi.add_argument("--session-dir", default="")
+    pi.add_argument("--fps", type=float, default=0.5, help="PPT sampling FPS for Dual-Gate dedup")
+    pi.add_argument("--bb-fps", type=float, default=0.25, help="Teacher/blackboard sampling FPS")
+    pi.add_argument("--audio-source", choices=["auto", "teacher", "ppt"], default="auto")
+    pi.add_argument("--audio-bitrate", default="96k", help="Output mono MP3 bitrate")
+    pi.add_argument("--trim-ppt-margins", action="store_true", help="Trim top toolbar & bottom clock margins from PPT stream")
+    pi.add_argument("--no-blackboard", action="store_true")
+    pi.add_argument("--max-lecture-minutes", type=float, default=0.0, help="Process only first N minutes (0 = full video)")
+    pi.add_argument("--delete-source-videos", action="store_true", help="Delete input MP4 file(s) after verified completion")
+    pi.add_argument("--legacy-flat", action="store_true", help="Write directly into session root instead of runs/<run_id>/")
+    pi.add_argument("--run-id", default="", help="Optional explicit run identifier")
+    pi.set_defaults(func=cmd_ingest)
+
+    pf = sub.add_parser("fetch", help="Read lecture MP4 byte ranges or fetch full streams from the logged-in player.")
+    pf.add_argument("--course", required=True)
+    pf.add_argument("--session", default="", help="Single session ID (e.g. S01)")
+    pf.add_argument("--sessions", default="", help="Batch session queue (e.g. '1-28' or '1,3,5')")
+    pf.add_argument("--current-page", action="store_true", help="Fetch whatever session is currently open under --session label")
+    pf.add_argument("--resume", action="store_true", help="Skip sessions with a verified complete recording")
+    pf.add_argument("--auto-open-course", action="store_true", help="Auto-click matching --course card on #/home before handoff")
+    pf.add_argument("--out-root", default="", help="Optional root output directory (defaults to ./sessions)")
+    pf.add_argument("--session-dir", default="")
+    pf.add_argument("--target-id", default="", help="Internal: attach directly to a specific CDP targetId")
+    pf.add_argument("--browser", choices=["chrome", "edge"], default="chrome")
+    pf.add_argument("--profile-dir", default="")
+    pf.add_argument("--width", type=int, default=1920)
+    pf.add_argument("--height", type=int, default=1080)
+    pf.add_argument("--port", type=int, default=DEFAULT_CDP_PORT)
+    pf.add_argument("--url-match", default="course.hdu.edu.cn")
+    pf.add_argument("--channel", default="教师1")
+    pf.add_argument("--layout", default="双屏")
+    pf.add_argument("--fps", type=float, default=0.5)
+    pf.add_argument("--bb-fps", type=float, default=0.25)
+    pf.add_argument("--audio-source", choices=["auto", "teacher", "ppt"], default="auto")
+    pf.add_argument("--audio-bitrate", default="96k")
+    pf.add_argument("--trim-ppt-margins", action="store_true")
+    pf.add_argument("--no-blackboard", action="store_true")
+    pf.add_argument("--max-lecture-minutes", type=float, default=0.0)
+    pf.add_argument("--download-timeout", type=float, default=60.0)
+    pf.add_argument("--download-workers", type=int, default=2, help="Parallel HTTP download workers (default 2)")
+    pf.add_argument(
+        "--stream-mode",
+        choices=["sparse", "smart", "both", "ppt-only"],
+        default="sparse",
+        help=(
+            "sparse samples keyframes and extracts audio (default). "
+            "smart checks the classified PPT stream for audio and may fetch both. "
+            "both downloads all selected streams. "
+            "ppt-only selects the classified PPT stream when both sizes are known."
+        ),
+    )
+    pf.add_argument("--ppt-interval", type=float, default=6.0, help="Sparse mode PPT keyframe interval in seconds (default 6.0)")
+    pf.add_argument("--max-bb-frames", type=int, default=75, help="Sparse/smart mode max remote blackboard keyframes (default 75)")
+    pf.add_argument("--keep-videos", action="store_true", help="Fetch complete MP4 streams and retain them after successful ingestion")
+    pf.add_argument("--legacy-flat", action="store_true", help="Write directly into session root instead of runs/<run_id>/")
+    pf.add_argument("--run-id", default="")
+    pf.add_argument("--handoff-headless", action="store_true", help="Close headed Chrome & relaunch active tab headless muted")
+    pf.add_argument("--headless-url", default="", help="Launch headless muted Chrome directly to this URL")
+    pf.add_argument("--keep-browser", action="store_true", help="Keep spawned headless browser alive after fetching")
+    pf.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to Chromium")
+    pf.add_argument("--auto-config", action=argparse.BooleanOptionalAction, default=True)
+    pf.add_argument("--stop-file", default="")
+    pf.set_defaults(func=cmd_fetch)
+
+    pr = sub.add_parser("record", help="Fallback: record silent virtual-sink audio + background PPT/BB.")
     pr.add_argument("--course", required=True)
     pr.add_argument("--session", default="", help="Single session ID (e.g. S39)")
     pr.add_argument("--sessions", default="", help="Batch session queue (e.g. '37,38,39' or '37-39')")

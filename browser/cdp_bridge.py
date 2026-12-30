@@ -1,12 +1,7 @@
 """Zero-dependency Chromium launcher & stdlib WebSocket CDP bridge.
 
-Strict compliance:
-- Only uses CDP `Page.enable`, `Page.navigate`, `Page.addScriptToEvaluateOnNewDocument`,
-  and `Runtime.evaluate`.
-- Never calls `Network.*` and never reads media `src`/`currentSrc` URLs.
-- Routes `<video>`/`<audio>`/`AudioContext` outputs to a dedicated silent virtual
-  Windows playback device via `setSinkId`, compatible with Chrome 159 & Edge 159
-  (avoids `--load-extension`, which Chrome 137+ silently ignores).
+Controls the classroom player, captures screenshots and routes media elements
+and AudioContext outputs to a dedicated virtual playback device via setSinkId.
 """
 
 from __future__ import annotations
@@ -105,6 +100,7 @@ def launch_hdu_browser(
     extra_origins: list[str] | None = None,
     headless: bool = False,
     no_sandbox: bool = False,
+    mute_audio: bool = False,
 ) -> subprocess.Popen:
     """Launch an isolated Chromium window ready for occluded background capture."""
     exe = find_browser_executable(browser)
@@ -133,6 +129,8 @@ def launch_hdu_browser(
         cmd.append(f"--window-position={window_pos[0]},{window_pos[1]}")
     if headless:
         cmd.append("--headless=new")
+    if mute_audio:
+        cmd.append("--mute-audio")
     env_no_sandbox = os.environ.get("HDU_CHROME_NO_SANDBOX", "").strip().lower() in ("1", "true", "yes")
     if no_sandbox or env_no_sandbox:
         cmd.append("--no-sandbox")
@@ -327,6 +325,7 @@ def handoff_to_headless(
     require_url_substr: str = "",
     no_sandbox: bool = False,
     sink_keywords: list[str] | None = None,
+    mute_audio: bool = False,
 ) -> tuple[subprocess.Popen, str]:
     """Read active play-center URL, close headed Chrome cleanly, relaunch headless.
 
@@ -360,6 +359,7 @@ def handoff_to_headless(
         extra_origins=extra_origins,
         headless=True,
         no_sandbox=no_sandbox,
+        mute_audio=mute_audio,
     )
     if sink_keywords:
         blank_tgt = find_page_target(port=port, url_match="", wait_seconds=15.0)
@@ -427,7 +427,7 @@ def open_hdu_course_play_center(
 ) -> str:
     """Open a recorded VOD course card from `#/home` via real CDP mouse click.
 
-    Returns the resulting `#/play-center` URL. Does not read media URLs or bypass auth.
+    Returns the resulting `#/play-center` URL.
     """
     if not course_keyword:
         raise ValueError("course_keyword is required for open_hdu_course_play_center")
@@ -984,7 +984,7 @@ class CDPClient:
         return state or {}
 
     def get_player_telemetry(self) -> dict[str, Any]:
-        """Read safe geometry & playback telemetry (NO media URLs / NO network)."""
+        """Read player geometry, playback progress and audio routing state."""
         js = """
         (() => {
           const vids = Array.from(document.querySelectorAll('video')).map((v, idx) => {
@@ -1084,7 +1084,7 @@ class CDPClient:
         layout: str = "双屏",
         from_start: bool = False,
     ) -> dict[str, Any]:
-        """Configure HDU Smart Classroom player UI safely via DOM clicks (no network/src access)."""
+        """Configure HDU Smart Classroom player controls via DOM clicks."""
         speed_label = f"{float(speed):g}X" if speed is not None else None
         payload = json.dumps(
             {
@@ -1420,6 +1420,119 @@ class CDPClient:
         info["retried"] = retried
         info.pop("rect", None)
         return info
+
+    def install_silent_pause_hook(self) -> dict[str, Any]:
+        """Keep all media elements muted and paused without touching virtual audio sinks."""
+        hook_js = """
+        (() => {
+          if (window.__hduSilentPauseHooked) {
+            document.querySelectorAll('video,audio').forEach(el => {
+              try { el.muted = true; el.volume = 0; if (!el.paused) el.pause(); } catch (_e) {}
+            });
+            return { ok: true, alreadyInstalled: true };
+          }
+          window.__hduSilentPauseHooked = true;
+          const silence = (el) => {
+            try { el.muted = true; el.volume = 0; el.autoplay = false; } catch (_e) {}
+            try { if (!el.paused) el.pause(); } catch (_e) {}
+          };
+          const origPlay = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function() {
+            silence(this);
+            return Promise.resolve();
+          };
+          document.querySelectorAll('video,audio').forEach(silence);
+          const startMo = () => {
+            const root = document.documentElement || document;
+            const mo = new MutationObserver(muts => {
+              for (const m of muts) {
+                for (const n of m.addedNodes) {
+                  if (!n || n.nodeType !== 1) continue;
+                  if (n.matches && n.matches('video,audio')) silence(n);
+                  if (n.querySelectorAll) n.querySelectorAll('video,audio').forEach(silence);
+                }
+              }
+            });
+            mo.observe(root, { childList: true, subtree: true });
+          };
+          if (document.documentElement) startMo();
+          else document.addEventListener('DOMContentLoaded', startMo, { once: true });
+          return { ok: true, alreadyInstalled: false, hookedPlay: typeof origPlay === 'function' };
+        })();
+        """
+        self.send("Page.addScriptToEvaluateOnNewDocument", {"source": hook_js})
+        return self.evaluate(hook_js, await_promise=False) or {}
+
+    def get_media_sources(self) -> dict[str, Any]:
+        """Inspect `<video>` elements and return their current media source info in memory."""
+        js = """
+        (() => {
+          const vids = Array.from(document.querySelectorAll('video')).map((v, idx) => {
+            const src = v.currentSrc || v.src || '';
+            const low = src.toLowerCase();
+            const r = v.getBoundingClientRect();
+            return {
+              index: idx,
+              id: v.id || '',
+              src,
+              videoWidth: v.videoWidth || 0,
+              videoHeight: v.videoHeight || 0,
+              duration: Number.isFinite(v.duration) ? v.duration : 0,
+              readyState: v.readyState || 0,
+              networkState: v.networkState || 0,
+              rectCss: { x: r.left, y: r.top, w: r.width, h: r.height },
+              isBlob: low.startsWith('blob:'),
+              isHls: low.includes('.m3u8'),
+            };
+          });
+          return {
+            url: location.href || '',
+            origin: location.origin || '',
+            userAgent: navigator.userAgent || '',
+            header: (document.querySelector('.header-left')?.innerText || '').trim(),
+            videos: vids,
+          };
+        })()
+        """
+        return self.evaluate(js, await_promise=False) or {}
+
+    def get_cookies_for_url(self, url: str) -> str:
+        """Read cookies scoped strictly to a single URL (never leaks across origins)."""
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return ""
+        try:
+            res = self.send("Network.getCookies", {"urls": [url]})
+            cookies = res.get("cookies") or []
+            if cookies:
+                return "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
+        except Exception:
+            pass
+        # Only fall back to document.cookie if URL shares exact origin with current page
+        try:
+            target_p = urllib.parse.urlparse(url)
+            target_origin = f"{target_p.scheme}://{target_p.netloc}".lower()
+            page_origin = str(self.evaluate("location.origin || ''", await_promise=False) or "").lower()
+            if page_origin and target_origin == page_origin:
+                return str(self.evaluate("document.cookie || ''", await_promise=False) or "")
+        except Exception:
+            pass
+        return ""
+
+    def get_cookie_header(self, urls: list[str]) -> str:
+        """Deprecated multi-URL helper; prefer `get_cookies_for_url` for origin isolation."""
+        clean_urls = [str(u) for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
+        if not clean_urls:
+            return ""
+        if len(clean_urls) == 1:
+            return self.get_cookies_for_url(clean_urls[0])
+        # Refuse to concatenate cookies across distinct origins
+        origins = {
+            (urllib.parse.urlparse(u).scheme, urllib.parse.urlparse(u).netloc.lower())
+            for u in clean_urls
+        }
+        if len(origins) > 1:
+            return ""
+        return self.get_cookies_for_url(clean_urls[0])
 
     def close(self) -> None:
         with self._lock:

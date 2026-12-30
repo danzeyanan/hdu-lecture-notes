@@ -2,6 +2,54 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [3.2.0] - 2026-12-30
+### Added
+- **Separated video duration, audio duration & playable coverage (`media_timing`)** across `core/mp4_sparse.py`, `core/video_ingest.py`, `core/timeline.py`, `core/capture_state.py`, `core/audit.py`, and `core/notes_check.py`:
+  - Parses `mvhd` timescale, `edts/elst` (`start_offset_s`), `ctts` display PTS, and expected/received AAC sample counts.
+  - Emits `visual_range`, `playable_audio_range`, `audio_covered_sec`, `audio_coverage_ratio`, and `video_only_ranges` (`timeline` schema `1.1.0`).
+  - Short audio (`shortfall_s > 1.0`) or incomplete AAC samples can no longer report `complete` or be skipped by `--resume`.
+- **Two-pass low-budget adaptive PPT refinement** in `core/mp4_sparse.py` (`_plan_adaptive_refinement_kfs`, budget `max(2 MiB, 10% of coarse PPT wire bytes)`):
+  - Targets pre-flip ink frames and same-slide `stsz` frame-size spikes (`>= 25%`), prioritizes candidates across the full lecture, and coalesces skipped priority-1 intervals into compact `visual_blind_spots` windows.
+- **Persistent HTTP/1.1 Keep-Alive pool & bounded streaming memory** in `core/mp4_sparse.py`:
+  - Thread-local `_KeepAlivePool` (with transparent stale-socket retry and cross-origin credential stripping), bounded sliding-window AAC disk streaming (`tmp_aac` cleaned in `finally`), and 16-frame batched H.264 decoding (`iter_decoded_annexb_keyframes`).
+- **Contract & regression tests**: integrated `tests/test_waveguide_contract.py` (4 tests) and added `test_09_overlay_rejection_http_edges_and_legacy_promote` and `test_10_uint8_safety_slide65_menu_and_desktop_chrome` in `tests/test_v30_mp4_ingest.py`.
+
+### Fixed
+- **Versioned audit cache & safe `promote_run`**: bumped `AUDIT_RULE_VERSION` to `1.1.0`, resolved actual `runs/<id>/audio.mp3` inside `_session_fingerprint`, verified required artifacts before pointer switch, and protected healthy legacy flat `manifest.json` against partial/failed overwrite.
+- **HTTP Range safety & RFC 9110 multi-range slicing**: `_http_range_get` checks HTTP status and `Content-Length` before reading body bytes (`0` body reads on unexpected `200`); `_parse_multipart_segments` / `_extract_requested_spans` handle merged and out-of-order segments, reject conflicting overlaps, retry only missing spans, stop on `401`/`403`, and honor `Retry-After` on `429`. Tracks `http` byte counters in `manifest["source_media"]["sparse_stats"]`.
+- **Credential & log hygiene**: single-URL scoped cookies in `browser/cdp_bridge.py`, shared cross-origin credential stripping for sparse requests, probes, resumed transfers and full downloads, sanitized URLs/headers in CLI logs, course-header verification before transfer, and visual stream role classification in `smart`/`ppt-only` modes.
+- **Clean slide selection & `uint8` wraparound fix** in `vision/slide_dedup.py`:
+  - Fixed `uint8` subtraction underflow in `compute_slide_metrics`, `is_black_transition_frame`, and `analyze_frame_diff` by casting inputs to `float32`.
+  - Kept separate clean vs genuine-ink candidates; separated bottom/top hover toolbars before computing popup menu bounding boxes so toolbar-spawned and white-on-white context menus are rejected (`overlay_ignored`) without clobbering clean slides or flagging `has_annotations=True`.
+  - Suppressed transient Windows desktop / WPS edit-mode frames (up to 4 consecutive frames during pillarboxed slideshows) and kept black fade transitions out of saved slides.
+- **Representative slide selection** in `core/audit.py`: prioritizes multi-frame slides and uses endpoint-inclusive spacing when thinning so closing slides are preserved.
+
+## [3.1.0] - 2026-12-30
+### Added
+- **HTTP byte-range MP4 extraction (`core/mp4_sparse.py`)**
+  - Parses remote MP4 `moov` index tables (`stts`, `stsz`, `stsc`, `stco`/`co64`, `stss`, `avcC`, `esds`) over HTTP Range without downloading the full video.
+  - Reads probe data, the selected AAC track (ADTS) and sampled H.264 keyframes (Annex-B with SPS/PPS). Transfer volume depends on the source files and sampling settings. Verify audio coverage and brief slide changes separately.
+  - On `SparseUnsupportedError`, `fetch` switches to `smart`, which may download both streams. Passing `--keep-videos` requests complete MP4 files.
+- **New `fetch` options** include `--stream-mode {sparse,smart,both,ppt-only}` (default `sparse`), `--ppt-interval` (6.0 seconds), `--max-bb-frames` (75) and `--download-workers` (2).
+- **Multi-connection parallel HTTP Range downloader** in `core/video_ingest.py` (`connections`, `part_size`, per-chunk retry).
+- **3 new tests** in `tests/test_v30_mp4_ingest.py`: `test_06_parallel_range_download_with_retry`, `test_07_sparse_moov_parse_adts_and_annexb_decode`, and `test_08_sparse_dual_stream_e2e_savings_and_fallback`.
+
+### Fixed
+- In `fetch`, wait for `<video>` elements before calling `configure_hdu_player` and redact URL query tokens when printing `select_hdu_session` results.
+
+## [3.0.0] - 2026-12-30
+### Added
+- **Direct dual-MP4 ingestion & resumable downloader (`ingest`, `fetch`)** in `core/video_ingest.py`:
+  - Probes streams with `ffprobe`, estimates PPT and classroom roles from frames and resolution, and compares audio loudness when selecting a track.
+  - Extracts mono 44.1 kHz MP3 with `silencedetect` and `volumedetect`, streams RGB24 frames to `SlideDeduplicator` and `BlackboardTracker`, and writes nominal 1× `sync_points`, contact sheets and versioned manifests (`visual_mode="v3_native_mp4"`).
+  - Supports resumable HTTP `Range` downloads, temporary MP4 cleanup, `--keep-videos` for fetched files and `--delete-source-videos` for local imports.
+- **Browser helpers for muted MP4 fetch** in `browser/cdp_bridge.py`: `--mute-audio` flag, `install_silent_pause_hook()`, `get_media_sources()`, and in-memory `get_cookie_header()`.
+- **5 new tests** in `tests/test_v30_mp4_ingest.py` covering probe/classify/audio selection, dual-MP4 ingest + v2.4 offline compatibility, single-video ingest, Range resume + temp cleanup on error, and local headless Chrome mock `fetch` E2E.
+
+### Changed
+- The primary workflows are `fetch` for remote MP4 and `ingest` for local files. The `record` command supports authorized playback capture via a WASAPI virtual sink.
+- Updated `pyproject.toml` (`3.0.0`, added `core` package) and `.github/workflows/ci.yml` (`compileall` includes `core`; runs `unittest discover -s tests -v`).
+
 ## [2.4.0] - 2026-12-30
 ### Added
 - **Offline read-only course auditor (`audit`)** in `core/audit.py`: separates audio integrity, timeline coverage, and note link checks, safely migrates legacy absolute paths while rejecting `../` traversal, caches unchanged sessions, selects offline representative slides (retaining 100% cited images), and emits `audit.json` + `待复核.md`.

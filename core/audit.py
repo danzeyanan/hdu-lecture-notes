@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from core.timeline import build_timeline, format_mmss, load_session_manifest
 
-AUDIT_RULE_VERSION = "1.0.0"
+AUDIT_RULE_VERSION = "1.1.0"
 _KNOWN_SUBDIRS = ("slides", "blackboard", "sheets", "runs")
 _KNOWN_ROOT_FILES = ("audio.mp3", "notes.md", "manifest.json")
 _EXPLICIT_NO_VOD_RE = re.compile(r"暂无回放|暂无视频|暂未上传|未生成回放")
@@ -74,7 +74,7 @@ def select_representative_slides(
 ) -> dict[str, Any]:
     """Select representative slides offline without deleting or mutating original PNGs.
 
-    ALWAYS retains 100% of `cited_slide_indices` and all `has_annotations == True` slides.
+    Keep cited and annotated slides present in the manifest. Check missing references separately.
     Collapses dense single-frame camera/motion bursts into one stable representative per window.
     """
     slides = list(manifest.get("slides") or [])
@@ -131,12 +131,28 @@ def select_representative_slides(
             selected_extra.add(int(sl["index"]))
     _flush_burst()
 
-    # If still over budget for non-cited slides, evenly sample multi-frame candidates
+    # If still over budget for non-cited slides, prioritize multi-frame slides and preserve endpoints
     if len(selected_extra) > max_non_cited and max_non_cited > 0:
-        ordered = sorted(selected_extra)
-        step = len(ordered) / float(max_non_cited)
-        thinned = {ordered[min(len(ordered) - 1, int(i * step))] for i in range(max_non_cited)}
-        selected_extra = thinned
+        fc_by_idx = {int(sl["index"]): int(sl.get("frame_count") or 0) for sl in slides}
+
+        def _thin_inclusive(items: list[int], target: int) -> list[int]:
+            if target <= 0 or not items:
+                return []
+            if len(items) <= target:
+                return list(items)
+            if target == 1:
+                return [items[0]]
+            idxs = [int(round(i * (len(items) - 1) / float(target - 1))) for i in range(target)]
+            return [items[j] for j in dict.fromkeys(idxs)]
+
+        multi_frame = sorted(i for i in selected_extra if fc_by_idx.get(i, 0) >= 2)
+        single_frame = sorted(i for i in selected_extra if fc_by_idx.get(i, 0) <= 1)
+        if len(multi_frame) >= max_non_cited:
+            selected_extra = set(_thin_inclusive(multi_frame, max_non_cited))
+        else:
+            selected_extra = set(multi_frame) | set(
+                _thin_inclusive(single_frame, max_non_cited - len(multi_frame))
+            )
 
     kept = sorted(mandatory | selected_extra)
     kept_set = set(kept)
@@ -272,17 +288,31 @@ def _file_sig(path: Path) -> str:
     return f"{st.st_size}:{int(st.st_mtime_ns)}"
 
 
-def _session_fingerprint(session_dir: Path, manifest_path: Path | None, deep_audio: bool) -> str:
+def _session_fingerprint(
+    session_dir: Path,
+    manifest_path: Path | None,
+    deep_audio: bool,
+    resolved_audio_path: Path | None = None,
+) -> str:
     h = hashlib.sha256()
     h.update(f"rules={AUDIT_RULE_VERSION}|deep={int(deep_audio)}|".encode("utf-8"))
-    for p in (
-        manifest_path,
-        session_dir / "audio.mp3",
-        session_dir / "notes.md",
-        session_dir / "select_error.json",
-    ):
+    s_dir = Path(session_dir).resolve()
+    candidates: list[tuple[str, Path | None]] = [
+        ("current.json", s_dir / "current.json"),
+        (
+            f"manifest:{manifest_path.relative_to(s_dir).as_posix()}" if (manifest_path and manifest_path.resolve().is_relative_to(s_dir)) else "manifest",
+            manifest_path,
+        ),
+        (
+            f"audio:{resolved_audio_path.relative_to(s_dir).as_posix()}" if (resolved_audio_path and resolved_audio_path.resolve().is_relative_to(s_dir)) else "audio",
+            resolved_audio_path if resolved_audio_path is not None else (s_dir / "audio.mp3"),
+        ),
+        ("notes.md", s_dir / "notes.md"),
+        ("select_error.json", s_dir / "select_error.json"),
+    ]
+    for label, p in candidates:
         if p is not None:
-            h.update(f"{p.name}={_file_sig(p)}|".encode("utf-8"))
+            h.update(f"{label}={_file_sig(p)}|".encode("utf-8"))
     return h.hexdigest()[:16]
 
 
@@ -389,16 +419,19 @@ def _format_remediation(row: dict[str, Any]) -> tuple[str, str]:
     if row["visual_mode"] == "fallback_v3":
         reasons.append("曾触发 fallback_v3（静帧/最小化告警）")
         remedies.append("抽查对应时段课件是否完整")
+    if st == "partial":
+        cov_r = float((row.get("lecture_coverage") or {}).get("audio_coverage_ratio") or (row.get("lecture_coverage") or {}).get("coverage_ratio") or 0.0)
+        return f"音频未覆盖完整课程（覆盖率 {cov_r * 100:.1f}%）", "核对源视频与音轨长度或重新拉取；勿用残缺音轨跳过续跑"
     if not row["audio_integrity"].get("ok"):
         reasons.append(f"音频完整性异常：{row['audio_integrity'].get('issues')}")
-        remedies.append("保留旧目录并重录该节")
+        remedies.append("保留旧目录，核对音频文件与缺失区间后按需补采")
     if row["note_refs"].get("broken_png_refs", 0) > 0:
         reasons.append(f"笔记存在 {row['note_refs']['broken_png_refs']} 处断裂 PNG 引用")
         remedies.append("修复相对路径或核对原图")
     if row.get("slide_selection", {}).get("single_frame_total", 0) >= 80:
         sc = row["slide_selection"]
-        reasons.append(f"相机/运动帧过多（{sc['total']} 张，单帧 {sc['single_frame_total']} 张）")
-        remedies.append(f"离线代表帧筛选可减至 {sc['kept']} 张（保留 100% 已引用图）")
+        reasons.append(f"单帧图片较多（{sc['total']} 张，单帧 {sc['single_frame_total']} 张）")
+        remedies.append(f"离线筛选后保留 {sc['kept']} 张代表帧，另核对引用缺失和批注")
     return "；".join(reasons) or "待人工复核", "；".join(remedies) or "按受影响时段抽查"
 
 
@@ -509,18 +542,19 @@ def audit_course(
             rows.append(row)
             continue
 
-        fp = _session_fingerprint(s_dir, m_path, deep_audio)
-        if sid in cached_by_id and cached_by_id[sid].get("fingerprint") == fp:
-            rows.append(cached_by_id[sid])
-            cache_hits += 1
-            continue
-
         a_info = manifest.get("audio") or {}
         raw_audio_path = str(a_info.get("out_mp3_path") or "audio.mp3")
         resolved_mp3, mp3_status = resolve_session_relpath(m_path.parent, raw_audio_path)
         if resolved_mp3 is None and (m_path.parent / "audio.mp3").is_file():
             resolved_mp3 = m_path.parent / "audio.mp3"
             mp3_status = "ok_rel"
+
+        fp = _session_fingerprint(s_dir, m_path, deep_audio, resolved_audio_path=resolved_mp3)
+        if sid in cached_by_id and cached_by_id[sid].get("fingerprint") == fp:
+            rows.append(cached_by_id[sid])
+            cache_hits += 1
+            continue
+
         mp3_exists = resolved_mp3 is not None and resolved_mp3.is_file()
         mp3_bytes = resolved_mp3.stat().st_size if mp3_exists else 0
         expected_bytes = int(a_info.get("file_bytes") or 0)
@@ -593,16 +627,45 @@ def audit_course(
             and expected_bytes > 10_000
         )
 
-        # Separate audio integrity from coverage & review status
+        # Separate audio integrity from coverage & review status (unified with capture_state)
         audio_ok = len(issues) == 0
+        tl_dur = float(timeline.get("duration") or 0.0)
+        tl_cov_ratio = float(cov.get("audio_coverage_ratio") if cov.get("audio_coverage_ratio") is not None else cov.get("coverage_ratio") or 0.0)
+        covered_s = float(cov.get("covered_lecture_sec") or 0.0)
+        mt = manifest.get("media_timing") or {}
+        eff_speed = float(manifest.get("effective_speed") or manifest.get("speed_hint") or 1.0)
+        # Legacy 2-point fixture (start + ended=True) has 0-width segments even when audio_sec*speed covers duration
+        legacy_two_pt_full = (
+            not mt
+            and int(timeline.get("point_count") or 0) <= 2
+            and tl_dur > 0.0
+            and audio_sec > 0.0
+            and (audio_sec * max(0.5, eff_speed)) >= (tl_dur - 1.0)
+            and (fast_probe.get("duration_s") is None or (float(fast_probe["duration_s"]) * max(0.5, eff_speed)) >= (tl_dur - 1.0))
+        )
+        shortfall_s = 0.0 if legacy_two_pt_full else (max(0.0, tl_dur - covered_s) if tl_dur > 0.0 else 0.0)
+        exp_samples = int(mt.get("audio_samples_expected") or a_info.get("expected_samples") or 0)
+        got_samples = int(mt.get("audio_samples_received") or a_info.get("received_samples") or 0)
+        samples_incomplete = bool(exp_samples > 0 and got_samples < exp_samples)
+        if tl_dur > 0.0 and fast_probe.get("duration_s") is not None and not legacy_two_pt_full:
+            effective_audio_dur = float(fast_probe["duration_s"]) * (1.0 if mt else max(0.5, eff_speed))
+            if (tl_dur - effective_audio_dur) > 1.0:
+                shortfall_s = max(shortfall_s, tl_dur - effective_audio_dur)
+                tl_cov_ratio = min(tl_cov_ratio, round(max(0.0, effective_audio_dur / tl_dur), 4))
+
         if not audio_ok:
             status = "failed"
         elif stop_reason == "max_lecture_minutes_reached":
             status = "partial"
-        elif stop_reason == "video_ended" and not silence_alert and visual_mode != "fallback_v3" and note_refs["broken_png_refs"] == 0:
-            status = "complete"
+        elif stop_reason == "video_ended":
+            if tl_dur > 0.0 and shortfall_s > 1.0:
+                status = "partial" if tl_cov_ratio < 0.90 else "review"
+            elif samples_incomplete or silence_alert or visual_mode == "fallback_v3" or note_refs["broken_png_refs"] > 0:
+                status = "review"
+            else:
+                status = "complete"
         elif stop_reason == "max_minutes_reached":
-            status = "review" if float(cov.get("coverage_ratio") or 0.0) >= 0.90 else "partial"
+            status = "review" if tl_cov_ratio >= 0.90 else "partial"
         else:
             status = "review"
 
@@ -631,6 +694,10 @@ def audit_course(
                 "duration": timeline["duration"],
                 "covered_lecture_sec": cov["covered_lecture_sec"],
                 "coverage_ratio": cov["coverage_ratio"],
+                "audio_coverage_ratio": cov.get("audio_coverage_ratio", cov["coverage_ratio"]),
+                "visual_range": cov.get("visual_range"),
+                "playable_audio_range": cov.get("playable_audio_range"),
+                "video_only_ranges": cov.get("video_only_ranges", []),
                 "gaps": cov["gaps"],
                 "tail_stationary_sec": cov["tail_stationary_sec"],
                 "rollbacks": timeline["rollbacks"],

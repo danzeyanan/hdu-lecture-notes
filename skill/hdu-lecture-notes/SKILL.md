@@ -1,65 +1,85 @@
 ---
 name: hdu-lecture-notes
-description: 杭电智慧课堂（course.hdu.edu.cn）后台静默双倍速/多声卡并发录课与期末重点考点/知识点速查卡生成。通过隔离浏览器 + fail-closed CDP setSinkId 路由到静默虚拟声卡 + 版本化落盘 + 双门控 PPT 去重与黑板增强，默认交付精炼准实的重点考点、核心知识点/公式、母题解法与失分红线速查卡（时间轴/证据质检仅作 AI 后台自查，review.html 按需生成）。
+description: 在杭电智慧课堂（course.hdu.edu.cn）用专用浏览器检查媒体请求、按 HTTP Range 提取回放，或导入本地 MP4、录制播放过程。核对课件、板书和原声，生成复习笔记或考点速查卡。也用于离线审计和光波导 S01 实课回归。
 ---
 
-# 杭电智慧课堂 · 后台静默录课与考点速查工作流（v2.4）
+# 杭电智慧课堂采集与复习笔记
 
-工具目录：`<PROJECT_DIR>`（例如本机 `hdu-lecture-notes` 目录）
-Python 解释器：`<PROJECT_DIR>\.venv\Scripts\python.exe`
+工具目录为 `<PROJECT_DIR>`。仓库版安装时将路径占位符换成本机项目目录。按任务选用下方步骤。已有材料可从离线核查开始。
 
-## 严格合规红线
-- **禁止**抓包、嗅探网络请求、调用 CDP `Network.*`、读取 `.mp4` 媒体直链或绕过平台下载限制。
-- **禁止**修改 Windows 系统音频设置、音量合成器、默认播放设备或注册表。
-- **禁止**改动用户日常 Edge/Chrome 个人配置。
-- **保护原件**：审计与新版输出默认写入独立目录，不得覆盖既有录音、原图或历史笔记。
+## 在线调试与数据保存
 
-## 默认交付原则（考点优先，不堆废料）
-- **给用户看的默认成品**：每门课 1 份 **2–3 页纯干货《考点与知识点速查卡》**——直接聚焦 **① 考情范围与失分红线 ② 必背核心数字/公式/概念表 ③ 高频母题标准解法与易错点 ④ 教材/PPT 勘误**。
-- **不默认生成**用户用不上的 `review.html` 回听网页、MP3 链接堆砌或冗长逐节报告（仅在用户明确要求回听定位时运行 `timeline` 生成 `review.html`）。
-- **AI 后台自查防编造**：`timeline.json`、`read_plan.json`、`evidence.jsonl` 与 `check-notes` 仅由 AI 在后台用来核准时间、保留“如果是我出题”等条件前提、过滤瞎编的“必考/不考”。
+- 在已授权课程页可以用专用 Chrome 抓包、通过 CDP Network 检查请求、读取 `video.currentSrc`、验证 Range 响应并按需下载原视频。沿用正常登录和课程验证。诊断时记录状态码、大小、耗时和错误类型，日志与报告中省去凭据和签名地址。
+- 使用项目浏览器配置 `browser_profile/`，保留日常浏览器和 Windows 系统音频设置。将实课测试、审计和样稿写入独立目录，保留已有录音、原图与笔记。
+- 实课回归默认选《光波导原理与器件》S01，核对实际课名和选中节次。用新建的 `pilot_*/` 完整跑一节，与 `sessions/` 分开。若本次无法访问 S01，标明原因，先完成离线验证。具体核查点见[操作与排障](references/hdu_player_guide.md)。
 
-## 标准四阶段流程
+## 1. 复用或启动项目浏览器
 
-### 阶段 1：启动专用隔离浏览器（首次需钉钉扫码）
+在 PowerShell 设置路径。已有可用的项目浏览器会话时直接复用。
+
 ```powershell
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' launch --wait
-```
-> 从 Agent Shell 启动时务必加 `--wait` 并配合 `IsDaemon=true` 常驻，防止终端退出回收子进程。操作细节见 [hdu_player_guide.md](references/hdu_player_guide.md)。
-
-### 阶段 2：后台静默采集（v2.4 fail-closed + 版本化落盘）
-单节录制（数字节次默认校验选课；录当前页片段请显式加 `--current-page`）：
-```powershell
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' record `
-  --course '<课程名>' --session '<节次ID>' --speed 2.0 --handoff-headless
-```
-多节无人值守并发连录（推荐 `--parallel 2` 或 `3`，避免高并发缓冲卡顿）：
-```powershell
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' record `
-  --course '<课程名>' --sessions '36-39' --parallel 3 --resume --auto-open-course --handoff-headless
-```
-- **可靠性保障**：`about:blank` 预装 fail-closed 静音门控钩子、父进程独占声卡分配 + `--strict-sink`、独立卡顿状态机（防 `+0.25s` 假进度死循环，10s 收尾窗口）、满队列丢帧与 `ffmpeg` 退出码校验、版本化 `runs/<run_id>/` + 原子 `current.json`、失败即返回非零退出码。
-- **视觉与效率**：CDP 模式下静态 PPT 不再误判 `fallback_v3`、翻页前单帧红笔批注保留、黑板时序中值缓存减半运算量。
-
-### 阶段 3：离线体检与读窗规划（纯标准库，Windows/WSL 通用）
-```powershell
-# 1. 只读体检（输出 audit.json 与 待复核.md，重复运行自动复用缓存）
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' audit `
-  --course-dir '<课程目录>' --report-dir '<报告目录>' --deep-audio
-
-# 2. 生成音频读窗计划与代表帧筛选列表（100% 保留已引用图，大幅砍掉教室走动废图）
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' read-plan `
-  --session-dir '<节次目录>' --out-dir '<输出目录>' --deep-audio
-
-# 3. （仅按需）用户明确要求人工回听定位时才生成离线 review.html
-& '<PROJECT_DIR>\.venv\Scripts\python.exe' '<PROJECT_DIR>\hdu_capture.py' timeline `
-  --session-dir '<节次目录>' --out-dir '<输出目录>'
+Set-Location -LiteralPath '<PROJECT_DIR>'
+$python = '.\.venv\Scripts\python.exe'
+& $python .\hdu_capture.py status
 ```
 
-### 阶段 4：多模态核查并输出精炼考点速查卡
-1. **读音频（强制规则）**：调用 `read_file` 读取 `audio.mp3` 时**必须显式传入 `AudioOptions: { StartTime, EndTime }`（毫秒）**，按 `read_plan.json` 分窗读取（省略会默认只读前 5 分钟）。内部时间校准统一查 `timeline.json`，不靠 `audio × speed` 盲猜。
-2. **读图与代表帧**：优先按 `read_plan.json` 的 `representative_slides` 与 `sheets/ppt_sheet_*.png`（`MediaResolution: "high"`）阅读，公式/撇号/分数表/红笔落点精读原图；板书模糊时标注 `[板书画质受限：据原声口述与标准解法补全，请对照核验]`。
-3. **极简高质量交付（详见 [notes_generation_prompt.md](references/notes_generation_prompt.md)）**：
-   - 先在后台核对 `evidence.jsonl` 中的考试范围、条件词（如“如果是我出题”不能写成无条件“必考”）、分值与教材勘误，必要时跑 `check-notes` 自查；
-   - **优先采用倒序速通**：先录每门课最后 2–3 节复习/习题课拿到重点与跳过项，再按需补录核心正课；
-   - 最终给用户交付**干净、好背、直接能印的 2–3 页《考点与知识点速查卡》**（默认不塞 `review.html`/MP3 链接或内部证据 ID 噪音）。
+需要启动浏览器时，在项目目录的独立常驻终端执行下列命令。按页面提示完成必要的登录验证。`launch --wait` 会占用当前终端，后续命令在前面设置过 `$python` 的终端运行。
+
+```powershell
+.\.venv\Scripts\python.exe .\hdu_capture.py launch --wait
+```
+
+## 2. 选择采集方式
+
+### 在线 MP4
+
+`fetch` 默认使用 `sparse`，并发 2，课件目标间隔 6 秒，板书候选上限 75 张。下面是实课回归示例，从已登录的课程首页开始。
+
+```powershell
+$course = '光波导原理与器件'
+$root = Join-Path $PWD ('pilot_waveguide_' + [guid]::NewGuid().ToString('N'))
+& $python .\hdu_capture.py fetch `
+  --course $course --session S01 --out-root $root --auto-open-course --handoff-headless
+if ($LASTEXITCODE -ne 0) { throw '本次采集失败，检查选课、请求及音轨' }
+$courseDir = Join-Path $root $course
+$sessionDir = Join-Path $courseDir 'S01'
+```
+
+普通批量整理可用 `--sessions '1-28' --resume` 替换单节参数，按实际课表调整。保留整包视频时用 `--stream-mode both --keep-videos`。核对本次音频、图片和清单后再判断是否完整。
+
+### 本地 MP4
+
+```powershell
+& $python .\hdu_capture.py ingest `
+  --course '<课程名>' --session '<节次ID>' `
+  --ppt-video '<PPT.mp4>' --teacher-video '<教师.mp4>'
+```
+
+传一次或两次 `--video` 可自动判断画面类型。默认保留源文件。
+
+### 录制播放过程
+
+如需录制且课程允许，可使用 `record`。并发录制按空闲虚拟声卡数量分配进程。
+
+```powershell
+& $python .\hdu_capture.py record `
+  --course '<课程名>' --session '<节次ID>' --speed 2.0 --auto-open-course --handoff-headless
+```
+
+## 3. 离线核查
+
+以下命令沿用 S01 示例的路径。对已有课程，分别设置材料目录 `$courseDir`、节次目录 `$sessionDir` 与独立输出目录 `$root`。深度音频检查需要 FFmpeg。
+
+```powershell
+& $python .\hdu_capture.py audit --course-dir $courseDir --report-dir (Join-Path $root 'audit') --deep-audio
+& $python .\hdu_capture.py read-plan --session-dir $sessionDir --out-dir (Join-Path $root 'plan') --deep-audio
+# 需要定位时间或回听时生成时间轴和回听页
+& $python .\hdu_capture.py timeline --session-dir $sessionDir --out-dir (Join-Path $root 'timeline')
+```
+
+## 4. 核对证据与写笔记
+
+1. 先看 `read_plan.json`，按当前工具实际能读取的长度分窗听音频。记录已读和未覆盖区间，核对回听时间时查 `timeline.json`。注意音频静音、播放器回退和课件尾段缺声。
+2. 从 `representative_slides` 和拼图定位原图，公式、撇号、分数、红笔落点逐一放大核实。看不清的内容标为待核，区分教师口述和自行补全。
+3. 期末复习可先看最后几节复习课，再回正课核对。考试范围、分值和勘误保留条件词。需要时记录 `evidence.jsonl` 并运行 `check-notes`。
+4. 默认每门课一份 2–3 页的《考点与知识点速查卡》，按用户要求调整篇幅和形式。证据、回听页和读窗计划可单独保留。详见[笔记与证据核查](references/notes_generation_prompt.md)。

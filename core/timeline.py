@@ -138,6 +138,14 @@ def build_timeline(
         )
 
     duration = max((p["dur"] for p in pts if math.isfinite(p["dur"]) and p["dur"] > 0), default=0.0)
+    media_timing = manifest.get("media_timing") or {}
+    for mt_key in ("target_duration_s", "source_video_duration_s"):
+        try:
+            mt_val = float(media_timing.get(mt_key) or 0.0)
+        except (TypeError, ValueError):
+            mt_val = 0.0
+        if math.isfinite(mt_val) and mt_val > duration:
+            duration = mt_val
 
     # Identify explicit jump/seek/nudge/rollback event wall times
     event_audio_breaks: list[float] = []
@@ -319,6 +327,8 @@ def build_timeline(
 
     if target_range is not None:
         t0, t1 = float(target_range[0]), float(target_range[1])
+    elif isinstance(media_timing.get("target_range"), list) and len(media_timing["target_range"]) == 2:
+        t0, t1 = float(media_timing["target_range"][0]), float(media_timing["target_range"][1])
     elif duration > 0:
         t0, t1 = 0.0, duration
     elif merged_lecture:
@@ -330,8 +340,15 @@ def build_timeline(
     coverage_ratio = round(min(1.0, covered_sec / target_len), 4) if target_len > 0 else 0.0
     gaps = _compute_gaps(merged_lecture, t0, t1) if target_len > 0 else []
 
+    playable_audio_range = (
+        [round(pts[0]["a"], 2), round(min(audio_sec_total or pts[-1]["a"], pts[-1]["a"]), 2)]
+        if pts
+        else ([0.0, round(audio_sec_total, 2)] if audio_sec_total > 0 else [0.0, 0.0])
+    )
+    video_only_ranges = [g for g in gaps if (g[1] - g[0]) > 1.0]
+
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "capture_id": str(manifest.get("run_id") or "legacy"),
         "session": str(manifest.get("session") or ""),
         "course": str(manifest.get("course") or ""),
@@ -344,10 +361,15 @@ def build_timeline(
         "segments": segments,
         "coverage": {
             "target_range": [round(t0, 2), round(t1, 2)],
+            "visual_range": [round(t0, 2), round(t1, 2)],
+            "playable_audio_range": playable_audio_range,
             "covered_lecture_sec": covered_sec,
+            "audio_covered_sec": covered_sec,
             "coverage_ratio": coverage_ratio,
+            "audio_coverage_ratio": coverage_ratio,
             "merged_intervals": [[round(a, 2), round(b, 2)] for a, b in merged_lecture],
             "gaps": gaps,
+            "video_only_ranges": video_only_ranges,
             "tail_stationary_sec": tail_stationary_sec,
         },
         "rollbacks": rollbacks,
@@ -428,6 +450,7 @@ def audio_to_lecture(timeline: dict[str, Any], audio_s: float) -> dict[str, Any]
 def lecture_to_audio(timeline: dict[str, Any], lecture_s: float) -> list[dict[str, Any]]:
     """Map a lecture timestamp to ALL matching audio candidates (handles rollbacks/rewatches)."""
     target_v = float(lecture_s)
+    max_audio_s = float(timeline.get("audio_sec") or 0.0)
     candidates: list[dict[str, Any]] = []
     for seg in timeline.get("segments") or []:
         kind = seg.get("kind")
@@ -435,10 +458,10 @@ def lecture_to_audio(timeline: dict[str, Any], lecture_s: float) -> list[dict[st
             pts = seg.get("points") or []
             if len(pts) == 1:
                 a0, v0 = pts[0]
-                if abs(v0 - target_v) <= 0.25:
+                if abs(v0 - target_v) <= 0.25 and (max_audio_s <= 0 or a0 <= max_audio_s + 0.05):
                     candidates.append(
                         {
-                            "audio_s": round(float(a0), 2),
+                            "audio_s": round(float(min(a0, max_audio_s) if max_audio_s > 0 else a0), 2),
                             "segment_id": seg["id"],
                             "kind": "playing",
                             "confidence": "interpolated" if timeline.get("has_explicit_events") else "estimated",
@@ -449,9 +472,11 @@ def lecture_to_audio(timeline: dict[str, Any], lecture_s: float) -> list[dict[st
                 lo, hi = (v0, v1) if v0 <= v1 else (v1, v0)
                 if lo - 1e-6 <= target_v <= hi + 1e-6 and (v1 - v0) > 1e-6:
                     a = a0 + (target_v - v0) * (a1 - a0) / (v1 - v0)
+                    if max_audio_s > 0 and a > max_audio_s + 0.05:
+                        continue
                     candidates.append(
                         {
-                            "audio_s": round(float(a), 2),
+                            "audio_s": round(float(min(a, max_audio_s) if max_audio_s > 0 else a), 2),
                             "segment_id": seg["id"],
                             "kind": "playing",
                             "confidence": "interpolated" if timeline.get("has_explicit_events") else "estimated",

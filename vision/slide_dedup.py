@@ -216,8 +216,16 @@ def compute_slide_metrics(
     When `mask_osd=True`, ignores the top-right OSD clock corner and bottom watermark band
     for comparison only (saved PNG crops remain completely unmodified).
     """
-    a = img_a if isinstance(img_a, np.ndarray) and img_a.shape == (CANONICAL_H, CANONICAL_W, 3) else to_canonical_rgb(img_a if isinstance(img_a, Image.Image) else Image.fromarray(img_a.astype(np.uint8)))
-    b = img_b if isinstance(img_b, np.ndarray) and img_b.shape == (CANONICAL_H, CANONICAL_W, 3) else to_canonical_rgb(img_b if isinstance(img_b, Image.Image) else Image.fromarray(img_b.astype(np.uint8)))
+    a = (
+        img_a.astype(np.float32, copy=False)
+        if isinstance(img_a, np.ndarray) and img_a.shape == (CANONICAL_H, CANONICAL_W, 3)
+        else to_canonical_rgb(img_a if isinstance(img_a, Image.Image) else Image.fromarray(img_a.astype(np.uint8)))
+    )
+    b = (
+        img_b.astype(np.float32, copy=False)
+        if isinstance(img_b, np.ndarray) and img_b.shape == (CANONICAL_H, CANONICAL_W, 3)
+        else to_canonical_rgb(img_b if isinstance(img_b, Image.Image) else Image.fromarray(img_b.astype(np.uint8)))
+    )
 
     if mask_osd:
         a = a.copy()
@@ -287,6 +295,173 @@ def classify_pair(
     return "same"
 
 
+def is_black_transition_frame(arr: np.ndarray) -> bool:
+    """Return True for near-black fade/blank transition frames (mean<18 and p95<42)."""
+    f = np.asarray(arr, dtype=np.float32)
+    luma = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+    return bool(float(luma.mean()) < 18.0 and float(np.percentile(luma, 95.0)) < 42.0)
+
+
+def is_pillarboxed_slide(arr: np.ndarray) -> bool:
+    """Return True for fullscreen 4:3 slides pillarboxed with dark vertical sidebars."""
+    f = np.asarray(arr, dtype=np.float32)
+    luma = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+    left_luma = float(luma[:, :35].mean())
+    right_luma = float(luma[:, -35:].mean())
+    center_luma = float(luma[:, 55:345].mean())
+    return bool(left_luma < 45.0 and right_luma < 45.0 and center_luma > 75.0)
+
+
+def is_desktop_or_editor_chrome(arr: np.ndarray, *, has_pillarbox_baseline: bool = False) -> bool:
+    """Detect transient Windows desktop / WPS edit-mode frames during a pillarboxed slideshow."""
+    if not has_pillarbox_baseline:
+        return False
+    f = np.asarray(arr, dtype=np.float32)
+    luma = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+    sat = f.max(axis=2) - f.min(axis=2)
+    left_luma = float(luma[:, :35].mean())
+    right_luma = float(luma[:, -35:].mean())
+    if left_luma <= 70.0 and right_luma <= 70.0:
+        return False
+    bot_strip_luma = luma[289:, :]
+    bot_side_luma = float(np.concatenate([bot_strip_luma[:, :35], bot_strip_luma[:, -35:]], axis=1).mean())
+    bot_mid_luma = float(luma[289:, 40:360].mean())
+    bot_std = float(bot_strip_luma.std())
+    bot_sat = float(sat[289:, :].mean())
+    return bool(bot_side_luma >= 45.0 and 30.0 <= bot_mid_luma <= 145.0 and bot_std < 28.0 and bot_sat < 35.0)
+
+
+def analyze_frame_diff(base_arr: np.ndarray, cand_arr: np.ndarray) -> dict[str, Any]:
+    """Classify local changes between `base_arr` and `cand_arr` as UI overlay vs genuine pen ink."""
+    base_f = np.asarray(base_arr, dtype=np.float32)
+    cand_f = np.asarray(cand_arr, dtype=np.float32)
+    diff_max = np.abs(cand_f - base_f).max(axis=2)
+    changed = diff_max > 25.0
+    changed_px = int(changed.sum())
+    h, w = changed.shape
+    total_px = float(h * w)
+    if changed_px == 0:
+        return {
+            "changed_px": 0,
+            "is_ui_overlay": False,
+            "is_genuine_pen_ink": False,
+            "vivid_ink_px": 0,
+            "has_cooccurring_toolbar": False,
+            "erased_ratio": 0.0,
+            "brightened_ratio": 0.0,
+            "overlay_reason": None,
+        }
+
+    # Edge toolbar / taskbar strip check (top 6% or bottom 8%)
+    top_h = max(1, int(round(h * 0.06)))
+    bot_y = int(round(h * 0.92))
+    edge_top_px = int(changed[:top_h, :].sum())
+    edge_bot_px = int(changed[bot_y:, :].sum())
+    edge_px = edge_top_px + edge_bot_px
+    has_cooccurring_toolbar = bool(edge_bot_px >= 40 or edge_top_px >= 40)
+    if changed_px >= 25 and (edge_px / float(changed_px)) >= 0.85:
+        return {
+            "changed_px": changed_px,
+            "is_ui_overlay": True,
+            "is_genuine_pen_ink": False,
+            "vivid_ink_px": 0,
+            "has_cooccurring_toolbar": True,
+            "erased_ratio": 0.0,
+            "brightened_ratio": 0.0,
+            "overlay_reason": "edge_toolbar",
+        }
+
+    # Exclude edge toolbar pixels when analyzing body overlays so an L-shaped union
+    # (hover toolbar + popup menu) does not dilute popup menu bounding-box metrics.
+    body_changed = changed.copy()
+    body_changed[:top_h, :] = False
+    body_changed[bot_y:, :] = False
+    mask = body_changed if int(body_changed.sum()) >= 25 else changed
+    mask_px = int(mask.sum())
+
+    # Vivid pen/highlighter ink check (high chroma AND strong chroma gain)
+    sat_base = base_f.max(axis=2) - base_f.min(axis=2)
+    sat_cand = cand_f.max(axis=2) - cand_f.min(axis=2)
+    vivid_mask = mask & (sat_cand >= 65.0) & ((sat_cand - sat_base) >= 40.0)
+    vivid_ink_px = int(vivid_mask.sum())
+    vivid_ratio = vivid_ink_px / float(max(1, mask_px))
+
+    # Neutral / low-chroma floating popup menu / dialog box / context menu check
+    low_chroma_changed = int((mask & (sat_cand < 45.0)).sum())
+    low_chroma_ratio = low_chroma_changed / float(max(1, mask_px))
+    ys, xs = np.where(mask)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    bw = x1 - x0
+    bh = y1 - y0
+    bbox_area = float(max(1, bw * bh))
+    fill_ratio = mask_px / bbox_area
+    # Also measure soft delta (>10) inside bbox to catch light-gray/white floating menus on white slides
+    soft_changed_bbox = int((diff_max[y0:y1, x0:x1] > 10.0).sum())
+    fill_ratio_soft = soft_changed_bbox / bbox_area
+    area_frac = bbox_area / total_px
+
+    # Calculate luminance & erasure features of changed pixels
+    cand_luma = 0.299 * cand_f[:, :, 0] + 0.587 * cand_f[:, :, 1] + 0.114 * cand_f[:, :, 2]
+    dark_overlay_ratio = float((cand_luma[mask] < 120.0).mean())
+    base_luma = 0.299 * base_f[:, :, 0] + 0.587 * base_f[:, :, 1] + 0.114 * base_f[:, :, 2]
+    mean_drop = float((base_luma[mask] - cand_luma[mask]).mean())
+    cand_std = float(cand_luma[mask].std())
+    erased_dark_px = int((mask & (base_luma < 145.0) & (cand_luma > 180.0) & ((cand_luma - base_luma) >= 35.0)).sum())
+    erased_ratio = erased_dark_px / float(max(1, mask_px))
+    brightened_px = int((mask & ((cand_luma - base_luma) >= 25.0)).sum())
+    brightened_ratio = brightened_px / float(max(1, mask_px))
+    bbox_bright_neutral = float(((cand_luma[y0:y1, x0:x1] > 175.0) & (sat_cand[y0:y1, x0:x1] < 35.0)).mean())
+
+    touches_edge = bool(x0 <= 3 or x1 >= w - 3 or y0 <= 3 or y1 >= h - 3)
+
+    is_ui_overlay = False
+    overlay_reason: str | None = None
+    # Floating context menu / control panel: dense neutral rectangle or toolbar-spawned white popup
+    if vivid_ratio < 0.25:
+        if area_frac >= 0.01 and area_frac <= 0.45 and fill_ratio >= 0.48 and low_chroma_ratio >= 0.65:
+            # Solid neutral box (e.g. white/gray menu or dark popup)
+            if cand_std < 55.0 or dark_overlay_ratio >= 0.45 or mean_drop >= 25.0 or touches_edge:
+                is_ui_overlay = True
+                overlay_reason = "floating_menu_box"
+        elif area_frac >= 0.015 and area_frac <= 0.45 and fill_ratio_soft >= 0.80 and low_chroma_ratio >= 0.85:
+            # Light-gray floating popup / context menu on white slide background
+            is_ui_overlay = True
+            overlay_reason = "light_menu_box"
+        elif touches_edge and area_frac >= 0.008 and area_frac <= 0.35 and fill_ratio >= 0.42 and low_chroma_ratio >= 0.72:
+            is_ui_overlay = True
+            overlay_reason = "edge_popup_panel"
+        elif dark_overlay_ratio >= 0.65 and fill_ratio >= 0.52 and area_frac >= 0.012 and low_chroma_ratio >= 0.75:
+            is_ui_overlay = True
+            overlay_reason = "dark_ui_overlay"
+        elif has_cooccurring_toolbar and area_frac <= 0.35 and low_chroma_ratio >= 0.70 and (
+            fill_ratio_soft >= 0.45 or bbox_bright_neutral >= 0.55 or erased_ratio >= 0.08 or brightened_ratio >= 0.20
+        ):
+            is_ui_overlay = True
+            overlay_reason = "toolbar_spawned_menu"
+        elif 0.008 <= area_frac <= 0.35 and low_chroma_ratio >= 0.75 and bbox_bright_neutral >= 0.60 and (
+            erased_ratio >= 0.15 or (brightened_ratio >= 0.30 and fill_ratio_soft >= 0.55)
+        ):
+            is_ui_overlay = True
+            overlay_reason = "white_menu_occlusion"
+
+    is_genuine_pen_ink = bool((not is_ui_overlay) and vivid_ink_px >= 35 and vivid_ratio >= 0.22)
+    return {
+        "changed_px": changed_px,
+        "is_ui_overlay": is_ui_overlay,
+        "is_genuine_pen_ink": is_genuine_pen_ink,
+        "vivid_ink_px": vivid_ink_px,
+        "fill_ratio": round(fill_ratio, 3),
+        "fill_ratio_soft": round(fill_ratio_soft, 3),
+        "area_frac": round(area_frac, 4),
+        "low_chroma_ratio": round(low_chroma_ratio, 3),
+        "has_cooccurring_toolbar": has_cooccurring_toolbar,
+        "erased_ratio": round(erased_ratio, 3),
+        "brightened_ratio": round(brightened_ratio, 3),
+        "overlay_reason": overlay_reason,
+    }
+
+
 @dataclass
 class SlideRecord:
     index: int
@@ -296,13 +471,15 @@ class SlideRecord:
     has_annotations: bool
     frame_count: int
     last_metrics: dict[str, float] | None = None
+    overlay_rejected: int = 0
+    selected_kind: str = "clean"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class SlideDeduplicator:
-    """Online Dual-Gate deduplicator that saves each slide cluster's final annotated state."""
+    """Online Dual-Gate deduplicator keeping separate clean & genuine-ink candidates per slide."""
 
     def __init__(
         self,
@@ -316,17 +493,23 @@ class SlideDeduplicator:
         self.records: list[SlideRecord] = []
         self._cur_index = 0
         self._cur_base_arr: np.ndarray | None = None
+        self._cur_clean_arr: np.ndarray | None = None
+        self._cur_clean_img: Image.Image | None = None
         self._cur_latest_arr: np.ndarray | None = None
         self._cur_latest_img: Image.Image | None = None
         self._cur_t_start = 0.0
         self._cur_t_end = 0.0
         self._cur_has_ann = False
         self._cur_frames = 0
+        self._cur_overlay_rejected = 0
         self._cur_last_metrics: dict[str, float] | None = None
         self._pending_ink_count = 0
         self._pending_ink_img: Image.Image | None = None
         self._pending_ink_arr: np.ndarray | None = None
         self._pending_ink_metrics: dict[str, float] | None = None
+        self._pillarbox_slides_seen = 0
+        self._pending_chrome_frames: list[tuple[Image.Image, float]] = []
+        self._bypass_chrome_filter = False
 
     def _promote_pending_ink(self) -> None:
         if self._pending_ink_img is not None and self._pending_ink_arr is not None:
@@ -341,12 +524,13 @@ class SlideDeduplicator:
 
     def _flush_current(self) -> SlideRecord | None:
         self._promote_pending_ink()
-        if self._cur_latest_img is None:
+        chosen_img = self._cur_latest_img if self._cur_has_ann else (self._cur_clean_img or self._cur_latest_img)
+        if chosen_img is None:
             return None
         self._cur_index += 1
         fname = f"slide_{self._cur_index:02d}.png"
         fpath = self.out_dir / fname
-        self._cur_latest_img.save(fpath, format="PNG")
+        chosen_img.save(fpath, format="PNG")
         rec = SlideRecord(
             index=self._cur_index,
             path=str(fpath),
@@ -355,64 +539,131 @@ class SlideDeduplicator:
             has_annotations=self._cur_has_ann,
             frame_count=self._cur_frames,
             last_metrics=self._cur_last_metrics,
+            overlay_rejected=self._cur_overlay_rejected,
+            selected_kind="ink" if self._cur_has_ann else "clean",
         )
+        if self._cur_frames >= 2 and self._cur_base_arr is not None and is_pillarboxed_slide(self._cur_base_arr):
+            self._pillarbox_slides_seen += 1
         self.records.append(rec)
         return rec
 
+    def _reset_cluster(self, slide_img: Image.Image, arr: np.ndarray, lecture_ts: float, metrics: dict[str, float] | None = None) -> None:
+        self._cur_base_arr = arr
+        self._cur_clean_arr = arr
+        self._cur_clean_img = slide_img.copy()
+        self._cur_latest_arr = arr
+        self._cur_latest_img = slide_img.copy()
+        self._cur_t_start = lecture_ts
+        self._cur_t_end = lecture_ts
+        self._cur_has_ann = False
+        self._cur_frames = 1
+        self._cur_overlay_rejected = 0
+        self._cur_last_metrics = metrics
+        self._pending_ink_count = 0
+        self._pending_ink_img = None
+        self._pending_ink_arr = None
+        self._pending_ink_metrics = None
+
     def process_frame(self, slide_img: Image.Image, lecture_ts: float) -> str:
-        """Ingest one full-res PPT crop. Returns event: 'init'|'flip'|'ink_update'|'ink_pending'|'same'."""
+        """Ingest one full-res PPT crop. Returns event: 'init'|'flip'|'ink_update'|'ink_pending'|'overlay_ignored'|'black_ignored'|'same'."""
         arr = to_canonical_rgb(slide_img)
+        if is_black_transition_frame(arr):
+            if self._cur_latest_arr is not None:
+                self._cur_t_end = max(self._cur_t_end, lecture_ts)
+            return "black_ignored"
+
+        if (
+            not self._bypass_chrome_filter
+            and self._pillarbox_slides_seen >= 2
+            and is_desktop_or_editor_chrome(arr, has_pillarbox_baseline=True)
+        ):
+            self._pending_chrome_frames.append((slide_img.copy(), lecture_ts))
+            if len(self._pending_chrome_frames) <= 4:
+                return "ui_chrome_ignored"
+            buffered = self._pending_chrome_frames
+            self._pending_chrome_frames = []
+            self._bypass_chrome_filter = True
+            last_ev = "same"
+            try:
+                for b_img, b_ts in buffered:
+                    last_ev = self.process_frame(b_img, b_ts)
+            finally:
+                self._bypass_chrome_filter = False
+            return last_ev
+
+        if not self._bypass_chrome_filter and self._pending_chrome_frames:
+            self._pending_chrome_frames.clear()
+
         if self._cur_latest_arr is None or self._cur_base_arr is None:
-            self._cur_base_arr = arr
-            self._cur_latest_arr = arr
-            self._cur_latest_img = slide_img.copy()
-            self._cur_t_start = lecture_ts
-            self._cur_t_end = lecture_ts
-            self._cur_has_ann = False
-            self._cur_frames = 1
-            self._pending_ink_count = 0
-            self._pending_ink_img = None
-            self._pending_ink_arr = None
-            self._pending_ink_metrics = None
+            self._reset_cluster(slide_img, arr, lecture_ts)
             return "init"
 
-        # Compare against base slide for flip detection, and latest saved state for ink updates
-        metrics_latest = compute_slide_metrics(self._cur_latest_arr, arr)
+        # Compare against clean/latest state; check flip against cluster base to avoid oscillation
+        ref_arr = self._cur_latest_arr if self._cur_has_ann else (self._cur_clean_arr if self._cur_clean_arr is not None else self._cur_latest_arr)
+        metrics_latest = compute_slide_metrics(ref_arr, arr)
         verdict = classify_pair(metrics_latest)
 
         if verdict == "flip":
-            # Also confirm it's a real flip vs the cluster's base image (prevents oscillation)
             metrics_base = compute_slide_metrics(self._cur_base_arr, arr)
-            if classify_pair(metrics_base) == "flip":
+            base_verdict = classify_pair(metrics_base)
+            if base_verdict == "flip":
+                # Before flipping, check if a huge UI dialog simply covers the current slide?
+                # Wait: real PPT flips have widespread content change; only ignore near-black/empty
                 self._flush_current()
-                self._cur_base_arr = arr
-                self._cur_latest_arr = arr
-                self._cur_latest_img = slide_img.copy()
-                self._cur_t_start = lecture_ts
-                self._cur_t_end = lecture_ts
-                self._cur_has_ann = False
-                self._cur_frames = 1
-                self._cur_last_metrics = metrics_latest
-                self._pending_ink_count = 0
-                self._pending_ink_img = None
-                self._pending_ink_arr = None
-                self._pending_ink_metrics = None
+                self._reset_cluster(slide_img, arr, lecture_ts, metrics=metrics_latest)
                 return "flip"
-            verdict = classify_pair(metrics_base)
+            verdict = base_verdict
+            metrics_latest = metrics_base
 
         self._cur_t_end = lecture_ts
         self._cur_frames += 1
 
         if verdict == "ink_update":
-            # Keep pending candidate so 1-frame final annotations before a flip are never dropped
-            self._pending_ink_count += 1
-            self._pending_ink_img = slide_img.copy()
-            self._pending_ink_arr = arr
-            self._pending_ink_metrics = metrics_latest
-            if self._pending_ink_count >= self.ink_debounce_frames:
-                self._promote_pending_ink()
-                return "ink_update"
-            return "ink_pending"
+            diff_info = analyze_frame_diff(self._cur_clean_arr if self._cur_clean_arr is not None else self._cur_base_arr, arr)
+            if diff_info["is_ui_overlay"]:
+                # Reject floating menus/toolbars: never overwrite clean candidate or mark has_annotations!
+                self._cur_overlay_rejected += 1
+                self._pending_ink_count = 0
+                self._pending_ink_img = None
+                self._pending_ink_arr = None
+                self._pending_ink_metrics = None
+                return "overlay_ignored"
+
+            if diff_info["is_genuine_pen_ink"]:
+                # Keep pending candidate so 1-frame final annotations before a flip are never dropped
+                self._pending_ink_count += 1
+                self._pending_ink_img = slide_img.copy()
+                self._pending_ink_arr = arr
+                self._pending_ink_metrics = metrics_latest
+                if self._pending_ink_count >= self.ink_debounce_frames:
+                    self._promote_pending_ink()
+                    return "ink_update"
+                return "ink_pending"
+
+            # Non-ink, non-overlay local update (e.g. progressive diagram/formula step reveal).
+            # Guard clean slide against ambiguous toolbar/brightening frames that erase slide content.
+            if (
+                diff_info["has_cooccurring_toolbar"]
+                or diff_info["erased_ratio"] >= 0.10
+                or diff_info["brightened_ratio"] >= 0.35
+            ):
+                self._cur_overlay_rejected += 1
+                self._pending_ink_count = 0
+                self._pending_ink_img = None
+                self._pending_ink_arr = None
+                self._pending_ink_metrics = None
+                return "overlay_ignored"
+            if not self._cur_has_ann:
+                self._cur_clean_img = slide_img.copy()
+                self._cur_clean_arr = arr
+                self._cur_latest_img = self._cur_clean_img
+                self._cur_latest_arr = arr
+                self._cur_last_metrics = metrics_latest
+            self._pending_ink_count = 0
+            self._pending_ink_img = None
+            self._pending_ink_arr = None
+            self._pending_ink_metrics = None
+            return "same"
 
         self._pending_ink_count = 0
         self._pending_ink_img = None
@@ -422,9 +673,12 @@ class SlideDeduplicator:
 
     def finalize(self) -> list[SlideRecord]:
         self._flush_current()
+        self._cur_clean_img = None
+        self._cur_clean_arr = None
         self._cur_latest_img = None
         self._cur_latest_arr = None
         self._cur_base_arr = None
         self._pending_ink_img = None
         self._pending_ink_arr = None
+        self._pending_chrome_frames.clear()
         return self.records

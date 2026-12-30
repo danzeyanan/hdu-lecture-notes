@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdu-lecture-notes"
-version = "2.3.4"
-description = "Compliant silent background lecture capture, dual-sink 4x parallel recording, PPT dedup & blackboard chalk enhancement for HDU Smart Classroom."
+version = "3.2.0"
+description = "HDU Smart Classroom lecture notes from HTTP byte ranges, local MP4 files or background recording, with audio extraction, slide deduplication and blackboard enhancement."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -27,7 +27,7 @@ hdu-capture = "hdu_capture:main"
 
 [tool.setuptools]
 py-modules = ["hdu_capture"]
-packages = ["audio", "browser", "vision"]
+packages = ["core", "audio", "browser", "vision"]
 
 [tool.ruff]
 target-version = "py311"
