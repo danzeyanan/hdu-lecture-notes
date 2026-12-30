@@ -16,7 +16,7 @@ Repository guide for human and AI contributors working on `hdu-lecture-notes`.
 - `vision/slide_dedup.py` — Dual-Gate PPT deduplication, 1-frame pre-flip ink preservation, OSD clock mask, source classifier, and red-pen clustering.
 - `vision/blackboard.py` — Adaptive chalkboard ROI, OSD clock trim, PTZ pan gate, smart-screen/whiteboard helpers, cached temporal median lecturer erasure, and chalk enhancement.
 - `vision/contact_sheet.py` — `3x2` / `2x2` native-tile timestamp contact sheet builder.
-- `tests/test_pipeline.py`, `tests/test_v24_suite.py`, `tests/test_v30_mp4_ingest.py` — Unit & E2E verification tests (auto-cleans temp artifacts).
+- `tests/test_pipeline.py` and `tests/test_v24_suite.py` — Unit & E2E verification tests (auto-cleans temp artifacts).
 - `skill/hdu-lecture-notes/` — Single-source Agent Skill specification, player guide, and notes-generation prompt.
 
 ## Course access and local data

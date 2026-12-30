@@ -132,7 +132,6 @@ vision/blackboard.py        # 自适应黑板 ROI + 时序中值缓存 + 粉笔�
 vision/contact_sheet.py     # 3x2 / 2x2 原尺寸时间戳联系图拼接
 tests/test_pipeline.py      # 采集/视觉/并发 E2E 测试
 tests/test_v24_suite.py     # v2.4 可靠性/回听/体检/质检/B1 拦截测试
-tests/test_v30_mp4_ingest.py # v3.0/v3.1 MP4 导入/并发 Range/稀疏拆包/E2E 测试
 skill/hdu-lecture-notes/    # 配套 Agent Skill 规范、操作手册与讲义提示词
 ```
 

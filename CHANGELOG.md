@@ -12,7 +12,6 @@ All notable changes to `hdu-lecture-notes` are documented in this file.
   - Targets pre-flip ink frames and same-slide `stsz` frame-size spikes (`>= 25%`), prioritizes candidates across the full lecture, and coalesces skipped priority-1 intervals into compact `visual_blind_spots` windows.
 - **Persistent HTTP/1.1 Keep-Alive pool & bounded streaming memory** in `core/mp4_sparse.py`:
   - Thread-local `_KeepAlivePool` (with transparent stale-socket retry and cross-origin credential stripping), bounded sliding-window AAC disk streaming (`tmp_aac` cleaned in `finally`), and 16-frame batched H.264 decoding (`iter_decoded_annexb_keyframes`).
-- **Contract & regression tests**: integrated `tests/test_waveguide_contract.py` (4 tests) and added `test_09_overlay_rejection_http_edges_and_legacy_promote` and `test_10_uint8_safety_slide65_menu_and_desktop_chrome` in `tests/test_v30_mp4_ingest.py`.
 
 ### Fixed
 - **Versioned audit cache & safe `promote_run`**: bumped `AUDIT_RULE_VERSION` to `1.1.0`, resolved actual `runs/<id>/audio.mp3` inside `_session_fingerprint`, verified required artifacts before pointer switch, and protected healthy legacy flat `manifest.json` against partial/failed overwrite.
@@ -32,7 +31,6 @@ All notable changes to `hdu-lecture-notes` are documented in this file.
   - On `SparseUnsupportedError`, `fetch` switches to `smart`, which may download both streams. Passing `--keep-videos` requests complete MP4 files.
 - **New `fetch` options** include `--stream-mode {sparse,smart,both,ppt-only}` (default `sparse`), `--ppt-interval` (6.0 seconds), `--max-bb-frames` (75) and `--download-workers` (2).
 - **Multi-connection parallel HTTP Range downloader** in `core/video_ingest.py` (`connections`, `part_size`, per-chunk retry).
-- **3 new tests** in `tests/test_v30_mp4_ingest.py`: `test_06_parallel_range_download_with_retry`, `test_07_sparse_moov_parse_adts_and_annexb_decode`, and `test_08_sparse_dual_stream_e2e_savings_and_fallback`.
 
 ### Fixed
 - In `fetch`, wait for `<video>` elements before calling `configure_hdu_player` and redact URL query tokens when printing `select_hdu_session` results.
@@ -44,7 +42,6 @@ All notable changes to `hdu-lecture-notes` are documented in this file.
   - Extracts mono 44.1 kHz MP3 with `silencedetect` and `volumedetect`, streams RGB24 frames to `SlideDeduplicator` and `BlackboardTracker`, and writes nominal 1× `sync_points`, contact sheets and versioned manifests (`visual_mode="v3_native_mp4"`).
   - Supports resumable HTTP `Range` downloads, temporary MP4 cleanup, `--keep-videos` for fetched files and `--delete-source-videos` for local imports.
 - **Browser helpers for muted MP4 fetch** in `browser/cdp_bridge.py`: `--mute-audio` flag, `install_silent_pause_hook()`, `get_media_sources()`, and in-memory `get_cookie_header()`.
-- **5 new tests** in `tests/test_v30_mp4_ingest.py` covering probe/classify/audio selection, dual-MP4 ingest + v2.4 offline compatibility, single-video ingest, Range resume + temp cleanup on error, and local headless Chrome mock `fetch` E2E.
 
 ### Changed
 - The primary workflows are `fetch` for remote MP4 and `ingest` for local files. The `record` command supports authorized playback capture via a WASAPI virtual sink.

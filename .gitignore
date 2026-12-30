@@ -31,3 +31,8 @@ stop.flag
 *.log
 .DS_Store
 Thumbs.db
+
+# Local media regression suites
+/tests/test_media_http.py
+/tests/test_v30_mp4_ingest.py
+/tests/test_waveguide_contract.py
