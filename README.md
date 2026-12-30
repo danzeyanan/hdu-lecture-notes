@@ -2,15 +2,15 @@
 
 [![CI](https://github.com/danzeyanan/hdu-lecture-notes/actions/workflows/ci.yml/badge.svg)](https://github.com/danzeyanan/hdu-lecture-notes/actions/workflows/ci.yml)
 
-面向 **杭州电子科技大学智慧课堂（`course.hdu.edu.cn`）** 的 Windows 11 合规后台静默录课、PPT 双门控去重、黑板粉笔增强与双声卡 **`~4×` 并发采集**工具链。
+面向 **杭州电子科技大学智慧课堂（`course.hdu.edu.cn`）** 的 Windows 11 合规后台静默录课、离线体检、分段精确回听与可溯源复习讲义工具链（`v2.4.0`）。
 
-- **耳机零外漏 / 零串音**：通过隔离 Chromium + 零依赖 stdlib WebSocket CDP `setSinkId`，把播放音频定向路由到本机静默虚拟声卡（`Steam Streaming Speakers` / `网易虚拟音频设备`），不改任何 Windows 系统音频设置。
-- **全隐形无头防最小化**：登录一次后支持 `--handoff-headless` 接管至 `--headless=new` + CDP `Page.captureScreenshot`，桌面零窗口、任务栏零图标。
-- **多虚拟声卡并发 `--parallel N`（`4×`~`8×` 提速）**：支持 `--sessions "37-40" --parallel N`（自动匹配本机空闲虚拟声卡：`Steam Streaming Speakers` / `网易虚拟音频设备` / `VB-Cable` / `Voicemeeter Banana`），多窗口 + 多独立 Python 子进程并行录制（2 并发实测等效 **`3.95×`**、串音隔离度 `> 100 dB`），并支持 `--resume` 断点续录。
-- **播放器全自动配置**：自动切换「`双屏` + 并排分屏 + 关闭流畅模式 + `教师1` 声道 + `2X` 倍速」、等待 `<video>` 与 UI 就绪后再开录（剔除冷启动转圈帧）、结束自动暂停。
-- **视觉智能处理（纯 PIL + NumPy，无 OpenCV）**：
-  - PPT 双门控去重 + 红笔批注聚类定稿 + `3×2` 原尺寸拼图；
-  - 黑板自适应裁切 + 顶部时钟避让 + 时序中值去老师人影 + 云台平移防重影 + 电子大屏自动跳过。
+- **Fail-closed 耳机零外漏 / 零串音**：在 `about:blank` 预装 `setSinkId` 静音门控钩子，路由失败或设备缺失时保持静音并暂停，不泄露至默认耳机、不改任何 Windows 系统音频设置。
+- **高可靠录制与版本化落盘**：父进程独占分配空闲虚拟声卡（`--strict-sink` 禁止跨卡回退）、独立卡顿状态机（防止 `+0.25s` 假进度死循环，10s 收尾窗口）、`ffmpeg` 退出码/丢帧/异步 stderr 监控、不可变 `runs/<run_id>/` + 原子 `current.json`（失败重录绝不覆盖旧成果）及统一非零退出码。
+- **离线体检与精确回听（纯标准库，Windows/WSL 通用）**：
+  - `audit`：只读体检旧课目录，区分音频完整性、覆盖率与选课失败，支持增量缓存与路径防越界；
+  - `timeline`：基于真实 `sync_points` 分段线性插值（留出校验 P95 `0.064s` vs 乘二估算 `9.920s`），支持回退双候选与零外链离线 `review.html`（提前 3s 预卷）；
+  - `read-plan` / `check-notes`：音频读窗规划、代表帧筛选（100% 保留已引用图）、`evidence.jsonl` 断言强度与 `<details>` 遮答案结构校验。
+- **视觉智能与效率（纯 PIL + NumPy，无 OpenCV）**：CDP 模式下静态 PPT 不再误判 `fallback_v3`、翻页前单帧红笔批注保留、OSD 时钟掩码与画面源分类、黑板时序中值缓存减半运算量。
 
 ## 合规声明
 
@@ -21,12 +21,12 @@
 
 仅供有合法观看权限的在校同学个人课堂复习整理使用。
 
-## 环境要求（Windows 11）
+## 环境要求（Windows 11；离线命令兼容 WSL/Linux）
 
-1. **Python 3.11+**
-2. **FFmpeg**（已加入 `PATH`）
-3. **Google Chrome** 或 **Microsoft Edge**
-4. 至少 1 张静默虚拟播放设备（推荐 `Steam Streaming Speakers`；2 并发再加 `网易虚拟音频设备`；4 并发可安装免费 `Voicemeeter Banana` 或 `VB-Cable`）
+1. **Python 3.11+**（`audit` / `timeline` / `read-plan` / `check-notes` 零第三方依赖）
+2. **FFmpeg**（已加入 `PATH`；`audit --deep-audio` 与录音编码使用）
+3. **Google Chrome** 或 **Microsoft Edge**（仅采集阶段需要）
+4. 至少 1 张静默虚拟播放设备（`Steam Streaming Speakers` / `网易虚拟音频设备` / `VB-Cable` / `Voicemeeter Banana`）
 
 ## 安装
 
@@ -48,65 +48,62 @@ python -m venv .venv
 ```powershell
 .\.venv\Scripts\python.exe .\hdu_capture.py launch --wait
 ```
-扫码进入智慧课堂首页（`#/home`）或目标课程播放页（`#/play-center`）即可。
 
 ### 3. 后台静默录制
 
-**单节（推荐隐形接管，按真实课程时长截断）：**
+**单节（数字节次默认选课校验；录当前页片段加 `--current-page`）：**
 ```powershell
 .\.venv\Scripts\python.exe .\hdu_capture.py record `
   --course "数学物理方法" --session "S39" --speed 2.0 --handoff-headless
 ```
-（测试前几分钟可加 `--max-lecture-minutes 10`。）
 
-**多节无人值守并发连录（从 `#/home` 自动点进课程，支持 `--parallel N` 与 `--resume` 断点续录）：**
+**多节无人值守并发连录（推荐 `--parallel 2` 或 `3`）：**
 ```powershell
 .\.venv\Scripts\python.exe .\hdu_capture.py record `
-  --course "数学物理方法" --sessions "36-39" --parallel 4 --resume `
+  --course "工程图学" --sessions "1-28" --parallel 3 --resume `
   --auto-open-course --handoff-headless
 ```
-（自动按本机可用虚拟声卡数上限分摊，例如 2 张声卡自动跑 2 并发，装齐 Voicemeeter Banana 凑 4 张后自动跑 4 并发。）
 
-输出目录：`sessions/<课程名>/<节次ID>/`
-- `audio.mp3`（`16 kHz` 单声道 `64 kbps`，47 分钟课 @ `2.0x` 约 `10.8 MB`）
-- `slides/slide_NN.png` & `sheets/ppt_sheet_*.png`
-- `blackboard/bb_NN_raw.png`、`bb_NN_enhanced.png` & `sheets/bb_sheet_*.png`
-- `manifest.json`（含 `effective_speed`、`lecture_captured_sec`、`visual_mode`、`sync_points`）
-- 队列模式额外生成课程级 `queue_manifest.json`
+输出目录：`sessions/<课程名>/<节次ID>/runs/<run_id>/`（通过 `current.json` 原子指向当前最优版本，旧平铺目录只读兼容为 `legacy`）。
 
-### 4. 重建拼图
+### 4. 离线体检、回听页、读窗与讲义质检
 ```powershell
-.\.venv\Scripts\python.exe .\hdu_capture.py sheets --session-dir ".\sessions\数学物理方法\S39"
+.\.venv\Scripts\python.exe .\hdu_capture.py audit --course-dir ".\sessions\工程图学" --report-dir ".\pilot_v24\audit" --deep-audio
+.\.venv\Scripts\python.exe .\hdu_capture.py timeline --session-dir ".\sessions\工程图学\S27" --out-dir ".\pilot_v24\S27"
+.\.venv\Scripts\python.exe .\hdu_capture.py read-plan --session-dir ".\sessions\工程图学\S21" --out-dir ".\pilot_v24\S21" --deep-audio
+.\.venv\Scripts\python.exe .\hdu_capture.py check-notes --target-dir ".\pilot_v24" --source-root ".\sessions"
 ```
 
-## 配套 AI 复习 Skill 与极简期末复习策略
+## 配套 AI 复习 Skill
 
-仓库内置可移植 Skill 说明：[skill/hdu-lecture-notes/SKILL.md](skill/hdu-lecture-notes/SKILL.md)（配合 [hdu_player_guide.md](skill/hdu-lecture-notes/references/hdu_player_guide.md)）。
+仓库唯一维护源：[skill/hdu-lecture-notes/SKILL.md](skill/hdu-lecture-notes/SKILL.md)（配合 [hdu_player_guide.md](skill/hdu-lecture-notes/references/hdu_player_guide.md) 与 [notes_generation_prompt.md](skill/hdu-lecture-notes/references/notes_generation_prompt.md)）。
 
-与其把整学期 38 节课全录成看不完的长文，更高效的期末策略是：
-1. **倒序先录最后 2–3 节**（复习课/习题课），第一时间拿到必考范围与跳过清单；
-2. **结合历年真题定点补录**高频薄弱正课（通常每门课仅需 5–8 节，双开约 1 小时出头）；
-3. **每门课只留 1 份 2–3 页速查卡**（按任课老师符号口径的公式表 + 核心母题 3 步模板 + 口头必考/不考清单），刷真题卡壳再按 `@MM:SS` 回查对应截屏。
+默认输出直接聚焦 **重点考点 + 核心知识点/公式 + 高频母题解法 + 失分红线**（每门课 2–3 页速查卡）；`timeline` / `evidence.jsonl` / `check-notes` 仅作为 AI 后台防漏听与防夸大自查工具，`review.html` 离线回听页按需生成。
 
 ## 运行自动化测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests\test_pipeline.py -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
-涵盖 10 项测试：双门控 PPT 去重、粉笔增强与 `3×2` 拼图、遮挡 `PrintWindow` E2E、无头 CDP + 播放器 UI 自动配置 E2E、黑板自适应 ROI + 时序中值去人影、虚拟声卡复用与零警告、节次队列切换、双虚拟声卡 FFT 串音隔离（`>100 dB`）、云台平移门控与电子大屏过滤、CLI `--parallel 2` 并发队列端到端验证。
+共 **21 项**单元与端到端测试（`CI=true` 自动运行 15 项零硬件核心测试并跳过 6 项需本机 Chrome/虚拟声卡的 E2E 测试，包含 B1 fail-closed 自动播放拦截实测）。
 
 ## 目录结构
 
 ```text
-hdu_capture.py              # 统一 CLI（launch / handoff / record / sheets / status）
-audio/loopback_recorder.py  # 单设备 WASAPI 环回 + 静音保活 + ffmpeg 流式 MP3 编码
-browser/cdp_bridge.py       # 零依赖 stdlib WebSocket CDP 桥 + setSinkId + 自动进课/配置
-vision/win32_capture.py     # PrintWindow(PW_RENDERFULLCONTENT) 与窗口健康监控
-vision/slide_dedup.py       # 双门控 PPT 去重与红笔批注聚类
-vision/blackboard.py        # 自适应黑板 ROI + 云台防重影 + 时序中值 + 粉笔增强
+hdu_capture.py              # 统一 CLI（采集命令 + 纯标准库离线命令）
+core/timeline.py            # 分段双时间插值、覆盖率并集与离线 review.html
+core/audit.py               # 只读旧课体检、路径防越界与离线代表帧筛选
+core/capture_state.py       # 纯 Python 卡顿状态机、独占声卡分配与版本化落盘
+core/notes_check.py         # read_plan 生成与 check-notes 证据/断言质检器
+audio/loopback_recorder.py  # 单设备 WASAPI 环回 + 丢帧/异步 stderr/退出码/静音区间
+browser/cdp_bridge.py       # 零依赖 WebSocket CDP 桥 + fail-closed setSinkId
+vision/win32_capture.py     # PrintWindow 与健康监控（CDP 静态 PPT 不误判）
+vision/slide_dedup.py       # 双门控去重、单帧红笔保留、OSD 掩码与源分类
+vision/blackboard.py        # 自适应黑板 ROI + 时序中值缓存 + 粉笔增强
 vision/contact_sheet.py     # 3x2 / 2x2 原尺寸时间戳联系图拼接
-tests/test_pipeline.py      # 10 项自动化单元与端到端测试
-skill/hdu-lecture-notes/    # 配套 Agent Skill 规范与速查手册
+tests/test_pipeline.py      # 12 项采集/视觉/并发 E2E 测试
+tests/test_v24_suite.py     # 9 项 v2.4 可靠性/回听/体检/质检/B1 拦截测试
+skill/hdu-lecture-notes/    # 配套 Agent Skill 规范、操作手册与讲义提示词
 ```
 
 ## 工程规范与变更记录

@@ -500,7 +500,7 @@ class PipelineTests(unittest.TestCase):
             time.sleep(0.8)
 
             stop_flag = tmp_dir / "stop.flag"
-            stop_timer = threading.Timer(5.8, lambda: stop_flag.write_text("stop", encoding="utf-8"))
+            stop_timer = threading.Timer(7.5, lambda: stop_flag.write_text("stop", encoding="utf-8"))
             stop_timer.start()
             try:
                 rc_code = cli_main([
@@ -522,13 +522,13 @@ class PipelineTests(unittest.TestCase):
                 stop_timer.cancel()
 
             self.assertEqual(rc_code, 0)
-            manifest_path = sess_dir / "manifest.json"
+            from core.timeline import load_session_manifest
+            manifest, manifest_path, _ = load_session_manifest(sess_dir)
             self.assertTrue(manifest_path.is_file())
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-            audio_mp3 = sess_dir / "audio.mp3"
+            audio_mp3 = manifest_path.parent / "audio.mp3"
             self.assertTrue(audio_mp3.is_file())
-            self.assertGreater(audio_mp3.stat().st_size, 5000)
+            self.assertGreater(audio_mp3.stat().st_size, 10000)
 
             # Verify captured virtual-sink audio loudness via ffmpeg volumedetect
             vd = subprocess.run(
@@ -544,7 +544,7 @@ class PipelineTests(unittest.TestCase):
             self.assertGreaterEqual(len(manifest["sync_points"]), 1)
             self.assertGreaterEqual(len(manifest["slides"]), 1)
             self.assertTrue(manifest["sheets"]["ppt_sheets"])
-            self.assertTrue(Path(manifest["sheets"]["ppt_sheets"][0]).is_file())
+            self.assertTrue((manifest_path.parent / manifest["sheets"]["ppt_sheets"][0]).is_file())
             print(
                 f"[PASS] Test 3 E2E: sink={manifest['audio']['sink_label']}, "
                 f"max_vol={max_db:.1f} dB, visual={manifest['visual_mode']}, "
@@ -696,7 +696,8 @@ class PipelineTests(unittest.TestCase):
                 "--max-minutes", "0.2",
             ])
             self.assertEqual(rc_code, 0)
-            manifest = json.loads((sess_dir / "manifest.json").read_text(encoding="utf-8"))
+            from core.timeline import load_session_manifest
+            manifest, manifest_path, _ = load_session_manifest(sess_dir)
             self.assertEqual(manifest["capture_backend"], "cdp")
             self.assertEqual(manifest["visual_mode"], "v2_ok", f"fallback={manifest.get('fallback_reason')}")
 
@@ -709,7 +710,7 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(pc.get("speedClicked"), f"player_config={pc}")
             self.assertGreaterEqual(manifest.get("effective_speed", 0.0), 1.9)
 
-            audio_mp3 = sess_dir / "audio.mp3"
+            audio_mp3 = manifest_path.parent / "audio.mp3"
             vd = subprocess.run(
                 [shutil.which("ffmpeg"), "-i", str(audio_mp3), "-af", "volumedetect", "-f", "null", "-"],
                 capture_output=True, text=True,
@@ -1304,8 +1305,11 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
                 iso = 20.0 * float(np.log10((m440 + 1e-6) / (m880 + 1e-6)))
                 return peak, iso, -iso
 
-            p1, iso1, _ = tone_stats(out_root / "par_e2e" / "S01" / "audio.mp3")
-            p2, _, iso2 = tone_stats(out_root / "par_e2e" / "S02" / "audio.mp3")
+            from core.timeline import load_session_manifest
+            _, m1_path, _ = load_session_manifest(out_root / "par_e2e" / "S01")
+            _, m2_path, _ = load_session_manifest(out_root / "par_e2e" / "S02")
+            p1, iso1, _ = tone_stats(m1_path.parent / "audio.mp3")
+            p2, _, iso2 = tone_stats(m2_path.parent / "audio.mp3")
             self.assertTrue(abs(p1 - 440.0) <= 20.0, f"S01 peak={p1:.1f}Hz")
             self.assertGreaterEqual(iso1, 20.0, f"S01 iso={iso1:.1f}dB")
             self.assertTrue(abs(p2 - 880.0) <= 20.0, f"S02 peak={p2:.1f}Hz")
@@ -1351,11 +1355,20 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
 
             done = tmp_dir / "S05"
             done.mkdir()
+            (done / "audio.mp3").write_bytes(b"\x00" * 50000)
             (done / "manifest.json").write_text(
                 json.dumps({"stop_reason": "video_ended", "audio": {"silence_alert": False, "file_bytes": 50000}}),
                 encoding="utf-8",
             )
             self.assertTrue(_is_session_completed(done))
+
+            missing_mp3 = tmp_dir / "S06"
+            missing_mp3.mkdir()
+            (missing_mp3 / "manifest.json").write_text(
+                json.dumps({"stop_reason": "video_ended", "audio": {"silence_alert": False, "file_bytes": 50000}}),
+                encoding="utf-8",
+            )
+            self.assertFalse(_is_session_completed(missing_mp3))
 
             fake_4_sinks = [
                 loopback_recorder.VirtualSinkInfo(

@@ -13,6 +13,7 @@ browser_profile_*/
 # Captured lecture outputs (audio, slides, blackboard, notes)
 sessions/
 recordings/
+pilot_*/
 
 # Local benchmarks, scratch artifacts & personal scripts
 bench_*/

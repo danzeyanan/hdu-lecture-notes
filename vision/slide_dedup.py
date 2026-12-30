@@ -154,14 +154,82 @@ def to_canonical_rgb(img: Image.Image) -> np.ndarray:
     return np.asarray(img, dtype=np.float32)
 
 
+def classify_video_source(img: Image.Image, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Classify a video crop into direct_ppt / whiteboard_camera / dark_chalkboard / classroom_camera."""
+    crop = img.convert("RGB").resize((160, 120), Image.Resampling.BILINEAR)
+    arr = np.asarray(crop, dtype=np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+
+    bright_ratio = float((luma > 165.0).mean())
+    very_bright_ratio = float((luma > 225.0).mean())
+    mean_luma = float(luma.mean())
+    low_chroma_ratio = float((chroma < 20.0).mean())
+    dark_board_ratio = float(
+        ((luma >= 16.0) & (luma <= 115.0) & ((g - r) >= -8.0) & ((g - b) >= -10.0) & (chroma <= 65.0)).mean()
+    )
+    if dark_board_ratio >= 0.28 and bright_ratio < 0.35:
+        return {"role": "dark_chalkboard", "confidence": round(min(0.95, dark_board_ratio + 0.2), 2)}
+    if very_bright_ratio >= 0.45 and low_chroma_ratio >= 0.72:
+        return {"role": "direct_ppt", "confidence": round(min(0.98, 0.5 + very_bright_ratio * 0.5), 2)}
+    if bright_ratio >= 0.35 and mean_luma >= 120.0 and low_chroma_ratio >= 0.55:
+        return {"role": "whiteboard_camera", "confidence": round(min(0.85, bright_ratio + 0.2), 2)}
+    return {"role": "classroom_camera", "confidence": 0.6}
+
+
+class DualVideoSourceTracker:
+    """Applies hysteresis so transient speaker occlusion never flips PPT/camera role assignments."""
+
+    def __init__(self, confirm_frames: int = 3):
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.locked_roles: dict[int, str] = {}
+        self._pending: dict[int, tuple[str, int]] = {}
+
+    def update(self, stream_idx: int, role: str) -> str:
+        cur = self.locked_roles.get(stream_idx)
+        if cur is None:
+            self.locked_roles[stream_idx] = role
+            self._pending.pop(stream_idx, None)
+            return role
+        if role == cur:
+            self._pending.pop(stream_idx, None)
+            return cur
+        p_role, count = self._pending.get(stream_idx, (role, 0))
+        count = count + 1 if p_role == role else 1
+        if count >= self.confirm_frames:
+            self.locked_roles[stream_idx] = role
+            self._pending.pop(stream_idx, None)
+            return role
+        self._pending[stream_idx] = (role, count)
+        return cur
+
+
 def compute_slide_metrics(
     img_a: Image.Image | np.ndarray,
     img_b: Image.Image | np.ndarray,
     block_size: int = BLOCK_SIZE,
+    mask_osd: bool = False,
 ) -> dict[str, float]:
-    """Compute Dual-Gate similarity metrics on canonical 400x300 RGB arrays."""
+    """Compute Dual-Gate similarity metrics on canonical 400x300 RGB arrays.
+
+    When `mask_osd=True`, ignores the top-right OSD clock corner and bottom watermark band
+    for comparison only (saved PNG crops remain completely unmodified).
+    """
     a = img_a if isinstance(img_a, np.ndarray) and img_a.shape == (CANONICAL_H, CANONICAL_W, 3) else to_canonical_rgb(img_a if isinstance(img_a, Image.Image) else Image.fromarray(img_a.astype(np.uint8)))
     b = img_b if isinstance(img_b, np.ndarray) and img_b.shape == (CANONICAL_H, CANONICAL_W, 3) else to_canonical_rgb(img_b if isinstance(img_b, Image.Image) else Image.fromarray(img_b.astype(np.uint8)))
+
+    if mask_osd:
+        a = a.copy()
+        b = b.copy()
+        # Mask top-right OSD clock and bottom copyright strip during scoring only
+        ch = int(round(CANONICAL_H * 0.11))
+        cx = int(round(CANONICAL_W * 0.60))
+        by = int(round(CANONICAL_H * 0.91))
+        a[:ch, cx:, :] = 0.0
+        b[:ch, cx:, :] = 0.0
+        a[by:, :, :] = 0.0
+        b[by:, :, :] = 0.0
 
     diff = np.abs(a - b)
     mad = float(diff.mean())
@@ -256,8 +324,23 @@ class SlideDeduplicator:
         self._cur_frames = 0
         self._cur_last_metrics: dict[str, float] | None = None
         self._pending_ink_count = 0
+        self._pending_ink_img: Image.Image | None = None
+        self._pending_ink_arr: np.ndarray | None = None
+        self._pending_ink_metrics: dict[str, float] | None = None
+
+    def _promote_pending_ink(self) -> None:
+        if self._pending_ink_img is not None and self._pending_ink_arr is not None:
+            self._cur_latest_img = self._pending_ink_img
+            self._cur_latest_arr = self._pending_ink_arr
+            self._cur_has_ann = True
+            self._cur_last_metrics = self._pending_ink_metrics
+        self._pending_ink_count = 0
+        self._pending_ink_img = None
+        self._pending_ink_arr = None
+        self._pending_ink_metrics = None
 
     def _flush_current(self) -> SlideRecord | None:
+        self._promote_pending_ink()
         if self._cur_latest_img is None:
             return None
         self._cur_index += 1
@@ -288,6 +371,9 @@ class SlideDeduplicator:
             self._cur_has_ann = False
             self._cur_frames = 1
             self._pending_ink_count = 0
+            self._pending_ink_img = None
+            self._pending_ink_arr = None
+            self._pending_ink_metrics = None
             return "init"
 
         # Compare against base slide for flip detection, and latest saved state for ink updates
@@ -308,6 +394,9 @@ class SlideDeduplicator:
                 self._cur_frames = 1
                 self._cur_last_metrics = metrics_latest
                 self._pending_ink_count = 0
+                self._pending_ink_img = None
+                self._pending_ink_arr = None
+                self._pending_ink_metrics = None
                 return "flip"
             verdict = classify_pair(metrics_base)
 
@@ -315,17 +404,20 @@ class SlideDeduplicator:
         self._cur_frames += 1
 
         if verdict == "ink_update":
+            # Keep pending candidate so 1-frame final annotations before a flip are never dropped
             self._pending_ink_count += 1
+            self._pending_ink_img = slide_img.copy()
+            self._pending_ink_arr = arr
+            self._pending_ink_metrics = metrics_latest
             if self._pending_ink_count >= self.ink_debounce_frames:
-                self._cur_latest_arr = arr
-                self._cur_latest_img = slide_img.copy()
-                self._cur_has_ann = True
-                self._cur_last_metrics = metrics_latest
-                self._pending_ink_count = 0
+                self._promote_pending_ink()
                 return "ink_update"
             return "ink_pending"
 
         self._pending_ink_count = 0
+        self._pending_ink_img = None
+        self._pending_ink_arr = None
+        self._pending_ink_metrics = None
         return "same"
 
     def finalize(self) -> list[SlideRecord]:
@@ -333,4 +425,6 @@ class SlideDeduplicator:
         self._cur_latest_img = None
         self._cur_latest_arr = None
         self._cur_base_arr = None
+        self._pending_ink_img = None
+        self._pending_ink_arr = None
         return self.records

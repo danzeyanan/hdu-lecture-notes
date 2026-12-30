@@ -250,7 +250,11 @@ def cdp_video_rect_to_window_px(
 
 
 class WindowHealthMonitor:
-    """Detects minimized, solid-color vanished, or frozen video capture states."""
+    """Detects minimized, solid-color vanished, or frozen video capture states.
+
+    Distinguishes static PPT slides (healthy while video clock/frames advance in CDP mode)
+    from genuine capture stalls, records bounded anomaly intervals, and recovers cleanly.
+    """
 
     def __init__(
         self,
@@ -264,9 +268,36 @@ class WindowHealthMonitor:
 
         self.visual_mode: str = "v2_ok"
         self.fallback_reason: str | None = None
+        self.had_fallback: bool = False
+        self.anomalies: list[dict[str, Any]] = []
+        self._open_anomaly: dict[str, Any] | None = None
         self._bad_frame_streak = 0
+        self._good_frame_streak = 0
         self._prev_thumb: np.ndarray | None = None
+        self._prev_video_frames: int | None = None
         self._frozen_since: float | None = None
+        self._start_wall: float | None = None
+
+    def _enter_fallback(self, reason: str, now: float) -> None:
+        self.visual_mode = "fallback_v3"
+        self.fallback_reason = reason
+        self.had_fallback = True
+        if self._open_anomaly is None:
+            rel_t = round(max(0.0, now - (self._start_wall or now)), 2)
+            self._open_anomaly = {"reason": reason, "start_wall": rel_t, "end_wall": None}
+            self.anomalies.append(self._open_anomaly)
+
+    def _maybe_recover(self, now: float) -> None:
+        if self.visual_mode == "fallback_v3":
+            self._good_frame_streak += 1
+            if self._good_frame_streak >= self.min_bad_frames:
+                if self._open_anomaly is not None:
+                    self._open_anomaly["end_wall"] = round(max(0.0, now - (self._start_wall or now)), 2)
+                    self._open_anomaly = None
+                self.visual_mode = "v2_ok"
+                self.fallback_reason = None
+        else:
+            self._good_frame_streak = 0
 
     def update(
         self,
@@ -274,14 +305,21 @@ class WindowHealthMonitor:
         roi_img: Image.Image | None,
         audio_active: bool,
         paused: bool,
+        *,
+        video_frames: int | None = None,
+        video_progressing: bool = False,
+        capture_backend: str = "printwindow",
+        now: float | None = None,
     ) -> str:
-        now = time.monotonic()
+        t_now = time.monotonic() if now is None else float(now)
+        if self._start_wall is None:
+            self._start_wall = t_now
 
         if capture_status != "ok" or roi_img is None:
             self._bad_frame_streak += 1
+            self._good_frame_streak = 0
             if self._bad_frame_streak >= self.min_bad_frames:
-                self.visual_mode = "fallback_v3"
-                self.fallback_reason = f"window_{capture_status}"
+                self._enter_fallback(f"window_{capture_status}", t_now)
             return self.visual_mode
 
         # Check solid-color vanish (e.g. Chromium #1a1a2e hidden page bg or black screen)
@@ -291,27 +329,37 @@ class WindowHealthMonitor:
         roi_std = float(thumb.std())
         if roi_std < self.solid_std_threshold:
             self._bad_frame_streak += 1
+            self._good_frame_streak = 0
             if self._bad_frame_streak >= self.min_bad_frames:
-                self.visual_mode = "fallback_v3"
-                self.fallback_reason = f"solid_color_vanish_std_{roi_std:.2f}"
+                self._enter_fallback(f"solid_color_vanish_std_{roi_std:.2f}", t_now)
             self._prev_thumb = thumb
             return self.visual_mode
 
         self._bad_frame_streak = 0
+        frames_advancing = False
+        if video_frames is not None:
+            if self._prev_video_frames is not None and int(video_frames) > self._prev_video_frames:
+                frames_advancing = True
+            self._prev_video_frames = int(video_frames)
 
-        # Check frozen video while audio is actively playing (not paused)
+        # Static PPT slides naturally remain visually identical for >15s while playing.
+        # In CDP mode, if playback clock/video frames are actively advancing, treat as healthy.
+        is_cdp_healthy_static = capture_backend == "cdp" and (video_progressing or frames_advancing)
+
         if audio_active and not paused and self._prev_thumb is not None:
             mad = float(np.abs(thumb - self._prev_thumb).mean())
-            if mad < 0.01:
+            if mad < 0.01 and not is_cdp_healthy_static:
                 if self._frozen_since is None:
-                    self._frozen_since = now
-                elif (now - self._frozen_since) >= self.frozen_seconds:
-                    self.visual_mode = "fallback_v3"
-                    self.fallback_reason = f"frozen_roi_>{self.frozen_seconds:.0f}s"
+                    self._frozen_since = t_now
+                elif (t_now - self._frozen_since) >= self.frozen_seconds:
+                    self._good_frame_streak = 0
+                    self._enter_fallback(f"frozen_roi_>{self.frozen_seconds:.0f}s", t_now)
             else:
                 self._frozen_since = None
+                self._maybe_recover(t_now)
         else:
             self._frozen_since = None
+            self._maybe_recover(t_now)
 
         self._prev_thumb = thumb
         return self.visual_mode

@@ -165,18 +165,25 @@ def create_browser_window_target(
     width: int = 1920,
     height: int = 1080,
     wait_seconds: float = 10.0,
+    sink_keywords: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Open a new top-level browser window via CDP Target.createTarget (same session)."""
+    """Open a new top-level browser window via CDP Target.createTarget (same session).
+
+    When `sink_keywords` is provided, opens `about:blank` first, installs the fail-closed
+    `setSinkId` hook via `Page.addScriptToEvaluateOnNewDocument`, and THEN navigates to `url`
+    so zero unrouted audio leaks on page load.
+    """
     ver = get_cdp_version(port=port, timeout=3.0)
     ws_url = ver.get("webSocketDebuggerUrl")
     if not ws_url:
         raise RuntimeError(f"Browser webSocketDebuggerUrl missing on port {port}")
+    initial_url = "about:blank" if sink_keywords else url
     bclient = CDPClient(ws_url, timeout=8.0)
     try:
         res = bclient.send(
             "Target.createTarget",
             {
-                "url": url,
+                "url": initial_url,
                 "newWindow": True,
                 "width": int(width),
                 "height": int(height),
@@ -189,15 +196,30 @@ def create_browser_window_target(
         raise RuntimeError("Target.createTarget returned empty targetId")
 
     deadline = time.monotonic() + wait_seconds
+    created_tgt = None
     while time.monotonic() < deadline:
         try:
             for t in list_cdp_targets(port=port, timeout=1.5):
                 if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
-                    return t
+                    created_tgt = t
+                    break
+            if created_tgt is not None:
+                break
         except Exception:
             pass
         time.sleep(0.2)
-    raise RuntimeError(f"Created target {target_id} did not become debuggable within {wait_seconds:.1f}s")
+    if created_tgt is None:
+        raise RuntimeError(f"Created target {target_id} did not become debuggable within {wait_seconds:.1f}s")
+
+    if sink_keywords:
+        c = CDPClient(created_tgt["webSocketDebuggerUrl"], timeout=12.0)
+        try:
+            c.enable_page()
+            c.install_audio_sink_hook(sink_keywords)
+            c.navigate(url)
+        finally:
+            c.close()
+    return created_tgt
 
 
 def close_browser_target(port: int, target_id: str) -> bool:
@@ -304,8 +326,13 @@ def handoff_to_headless(
     extra_origins: list[str] | None = None,
     require_url_substr: str = "",
     no_sandbox: bool = False,
+    sink_keywords: list[str] | None = None,
 ) -> tuple[subprocess.Popen, str]:
-    """Read active play-center URL, close headed Chrome cleanly, relaunch headless."""
+    """Read active play-center URL, close headed Chrome cleanly, relaunch headless.
+
+    When `sink_keywords` is provided, launches on `about:blank`, installs the fail-closed
+    `setSinkId` hook on the blank document, and THEN navigates to `active_url`.
+    """
     prof = Path(profile_dir) if profile_dir else DEFAULT_PROFILE_DIR
     if url_override:
         active_url = url_override
@@ -323,8 +350,9 @@ def handoff_to_headless(
             )
         close_cdp_browser(port=port, profile_dir=prof, wait_seconds=8.0)
 
+    launch_url = "about:blank" if sink_keywords else active_url
     proc = launch_hdu_browser(
-        url=active_url,
+        url=launch_url,
         browser=browser,
         port=port,
         profile_dir=prof,
@@ -333,6 +361,15 @@ def handoff_to_headless(
         headless=True,
         no_sandbox=no_sandbox,
     )
+    if sink_keywords:
+        blank_tgt = find_page_target(port=port, url_match="", wait_seconds=15.0)
+        c = CDPClient(blank_tgt["webSocketDebuggerUrl"], timeout=12.0)
+        try:
+            c.enable_page()
+            c.install_audio_sink_hook(sink_keywords)
+            c.navigate(active_url)
+        finally:
+            c.close()
     find_page_target(
         port=port,
         url_match=url_match if not url_override else "",
@@ -631,25 +668,37 @@ class CDPClient:
     def install_audio_sink_hook(
         self,
         target_keywords: list[str],
+        strict: bool = False,
     ) -> dict[str, Any]:
-        """Inject dynamic setSinkId routing hook for new & existing media elements."""
+        """Inject fail-closed setSinkId routing hook for new & existing media elements.
+
+        Guarantees zero unmuted playback on default speakers when routing fails, is denied,
+        or the target device is missing: elements stay muted and paused until `sinkId` matches.
+        """
         kw_json = json.dumps(target_keywords, ensure_ascii=False)
+        strict_js = "true" if strict else "false"
         hook_js = f"""
         (() => {{
           const TARGETS = {kw_json};
+          const STRICT = {strict_js};
           if (!window.__hduSinkState) {{
             window.__hduSinkState = {{
               installed: false,
               boundCount: 0,
+              blockedCount: 0,
+              audioContextBlocked: 0,
+              strictMode: STRICT,
               targetLabel: null,
               sinkId: null,
               lastError: null,
               availableOutputs: [],
               audioContextHooked: false,
+              routeVerified: false,
             }};
           }}
           window.__hduSinkTargets = TARGETS;
           const state = window.__hduSinkState;
+          state.strictMode = STRICT;
 
           let cachedPromise = null;
           function resolveSink(forceRefresh) {{
@@ -657,6 +706,8 @@ class CDPClient:
               cachedPromise = (async () => {{
                 if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {{
                   state.lastError = 'enumerateDevices_unavailable';
+                  state.sinkId = null;
+                  state.routeVerified = false;
                   return null;
                 }}
                 const devs = await navigator.mediaDevices.enumerateDevices();
@@ -664,7 +715,9 @@ class CDPClient:
                 state.availableOutputs = outs.map(d => d.label || '(unlabeled)');
                 for (const kw of (window.__hduSinkTargets || TARGETS)) {{
                   const kwLow = String(kw || '').toLowerCase();
-                  const hit = outs.find(d => d.label && d.label.toLowerCase().includes(kwLow));
+                  if (!kwLow) continue;
+                  const exact = outs.find(d => d.label && d.label.toLowerCase() === kwLow);
+                  const hit = exact || outs.find(d => d.label && d.label.toLowerCase().includes(kwLow));
                   if (hit && hit.deviceId) {{
                     state.sinkId = hit.deviceId;
                     state.targetLabel = hit.label;
@@ -672,9 +725,14 @@ class CDPClient:
                     return hit.deviceId;
                   }}
                 }}
+                state.sinkId = null;
+                state.targetLabel = null;
+                state.routeVerified = false;
                 state.lastError = 'target_sink_not_found';
                 return null;
               }})().catch(err => {{
+                state.sinkId = null;
+                state.routeVerified = false;
                 state.lastError = String(err);
                 return null;
               }});
@@ -682,45 +740,130 @@ class CDPClient:
             return cachedPromise;
           }}
 
-          async function routeMediaEl(el) {{
-            if (!el || typeof el.setSinkId !== 'function') return false;
-            try {{
-              const sinkId = await resolveSink(false);
-              if (!sinkId) return false;
-              if (el.sinkId !== sinkId) {{
-                await el.setSinkId(sinkId);
-                state.boundCount += 1;
-              }}
-              el.__hduSinkBound = el.sinkId === sinkId;
-              return el.__hduSinkBound;
-            }} catch (err) {{
-              state.lastError = String(err);
-              return false;
+          function rememberDesiredMuted(el) {{
+            if (el && typeof el.__hduDesiredMuted === 'undefined') {{
+              el.__hduDesiredMuted = Boolean(el.muted);
             }}
+          }}
+
+          function isElementBound(el) {{
+            return Boolean(el && state.sinkId && el.sinkId === state.sinkId && el.__hduSinkBound === true);
+          }}
+
+          function blockElement(el, reason) {{
+            if (!el) return false;
+            rememberDesiredMuted(el);
+            try {{ el.muted = true; }} catch (_e) {{}}
+            try {{ if (!el.paused) el.pause(); }} catch (_e) {{}}
+            el.__hduSinkBound = false;
+            state.blockedCount += 1;
+            if (reason) state.lastError = reason;
+            return false;
+          }}
+
+          async function routeMediaEl(el) {{
+            if (!el) return false;
+            rememberDesiredMuted(el);
+            if (typeof el.setSinkId !== 'function') {{
+              return blockElement(el, 'setSinkId_unsupported');
+            }}
+            if (isElementBound(el)) {{
+              return true;
+            }}
+            if (el.__hduRoutingPromise) {{
+              return el.__hduRoutingPromise;
+            }}
+            try {{ el.muted = true; }} catch (_e) {{}}
+            el.__hduRoutingPromise = (async () => {{
+              try {{
+                const sinkId = await resolveSink(false);
+                if (!sinkId) {{
+                  return blockElement(el, state.lastError || 'target_sink_not_found');
+                }}
+                if (el.sinkId !== sinkId) {{
+                  await el.setSinkId(sinkId);
+                  if (el.sinkId === sinkId) {{
+                    state.boundCount += 1;
+                  }}
+                }}
+                if (el.sinkId !== sinkId) {{
+                  return blockElement(el, 'sinkId_mismatch_after_set');
+                }}
+                el.__hduSinkBound = true;
+                state.routeVerified = true;
+                state.lastError = null;
+                if (el.__hduDesiredMuted === false) {{
+                  try {{ el.muted = false; }} catch (_e) {{}}
+                }}
+                return true;
+              }} catch (err) {{
+                // Ignore transient AbortError if a second route superseded it and succeeded
+                if (state.sinkId && el.sinkId === state.sinkId) {{
+                  el.__hduSinkBound = true;
+                  state.routeVerified = true;
+                  state.lastError = null;
+                  if (el.__hduDesiredMuted === false) {{
+                    try {{ el.muted = false; }} catch (_e) {{}}
+                  }}
+                  return true;
+                }}
+                return blockElement(el, String(err));
+              }} finally {{
+                el.__hduRoutingPromise = null;
+              }}
+            }})();
+            return el.__hduRoutingPromise;
           }}
 
           if (!state.installed) {{
             state.installed = true;
 
-            // Wrap play() with a brief mute-gate so zero audio leaks while binding sinkId.
+            // Fail-closed play() wrapper: NEVER unmutes or calls origPlay unless sinkId is verified.
             const origPlay = HTMLMediaElement.prototype.play;
             HTMLMediaElement.prototype.play = function(...args) {{
               const el = this;
-              const targetId = state.sinkId;
-              if (typeof el.setSinkId === 'function' && (!el.sinkId || (targetId && el.sinkId !== targetId))) {{
-                const prevMuted = el.muted;
-                el.muted = true;
-                return routeMediaEl(el).then(
-                  () => {{ el.muted = prevMuted; return origPlay.apply(el, args); }},
-                  () => {{ el.muted = prevMuted; return origPlay.apply(el, args); }}
-                );
+              rememberDesiredMuted(el);
+              if (isElementBound(el)) {{
+                return origPlay.apply(el, args);
               }}
-              return origPlay.apply(el, args);
+              try {{ el.muted = true; }} catch (_e) {{}}
+              return routeMediaEl(el).then(ok => {{
+                if (!ok || !isElementBound(el)) {{
+                  blockElement(el, state.lastError || 'route_blocked');
+                  return Promise.reject(new DOMException(
+                    'Blocked unrouted audio playback: ' + (state.lastError || 'route_failed'),
+                    'NotAllowedError'
+                  ));
+                }}
+                return origPlay.apply(el, args);
+              }});
             }};
+
+            // Intercept native autoplay / direct play events before unrouted audio leaks.
+            const guardEvent = (ev) => {{
+              const el = ev.target;
+              if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+              if (isElementBound(el)) return;
+              rememberDesiredMuted(el);
+              try {{ el.muted = true; }} catch (_e) {{}}
+              try {{ el.pause(); }} catch (_e) {{}}
+              state.blockedCount += 1;
+              routeMediaEl(el).then(ok => {{
+                if (ok && isElementBound(el) && el.__hduDesiredMuted === false) {{
+                  try {{ el.muted = false; }} catch (_e) {{}}
+                  origPlay.call(el).catch(() => {{}});
+                }}
+              }});
+            }};
+            document.addEventListener('play', guardEvent, true);
+            document.addEventListener('playing', guardEvent, true);
 
             // Wrap load() to proactively re-bind after source resets.
             const origLoad = HTMLMediaElement.prototype.load;
             HTMLMediaElement.prototype.load = function(...args) {{
+              rememberDesiredMuted(this);
+              this.__hduSinkBound = false;
+              try {{ this.muted = true; }} catch (_e) {{}}
               const res = origLoad.apply(this, args);
               routeMediaEl(this);
               return res;
@@ -733,37 +876,77 @@ class CDPClient:
               if (typeof tagName === 'string') {{
                 const t = tagName.toLowerCase();
                 if (t === 'video' || t === 'audio') {{
+                  rememberDesiredMuted(el);
+                  try {{ el.muted = true; }} catch (_e) {{}}
                   routeMediaEl(el);
                 }}
               }}
               return el;
             }};
 
-            // Hook AudioContext / webkitAudioContext if supported.
+            // Fail-closed AudioContext / webkitAudioContext hook.
             const AC = window.AudioContext || window.webkitAudioContext;
-            if (AC && typeof AC.prototype.setSinkId === 'function') {{
+            if (AC && AC.prototype) {{
               const origResume = AC.prototype.resume;
               AC.prototype.resume = function(...args) {{
                 const ctx = this;
+                if (typeof ctx.setSinkId !== 'function') {{
+                  state.audioContextBlocked += 1;
+                  state.lastError = state.lastError || 'audiocontext_setsinkid_unsupported';
+                  return Promise.reject(new DOMException(
+                    'Blocked unrouted AudioContext resume (setSinkId unsupported)',
+                    'NotAllowedError'
+                  ));
+                }}
                 return resolveSink(false).then(sinkId => {{
-                  if (sinkId && ctx.sinkId !== sinkId) {{
-                    return ctx.setSinkId(sinkId).catch(() => {{}}).then(() => origResume.apply(ctx, args));
+                  if (!sinkId) {{
+                    state.audioContextBlocked += 1;
+                    state.lastError = state.lastError || 'target_sink_not_found';
+                    return Promise.reject(new DOMException(
+                      'Blocked unrouted AudioContext resume (sink missing)',
+                      'NotAllowedError'
+                    ));
                   }}
-                  return origResume.apply(ctx, args);
+                  if (ctx.sinkId === sinkId) {{
+                    ctx.__hduSinkBound = true;
+                    return origResume.apply(ctx, args);
+                  }}
+                  return ctx.setSinkId(sinkId).then(() => {{
+                    if (ctx.sinkId !== sinkId) {{
+                      state.audioContextBlocked += 1;
+                      throw new Error('audiocontext_sinkid_mismatch');
+                    }}
+                    ctx.__hduSinkBound = true;
+                    return origResume.apply(ctx, args);
+                  }}, err => {{
+                    state.audioContextBlocked += 1;
+                    state.lastError = String(err);
+                    throw err;
+                  }});
                 }});
               }};
-              state.audioContextHooked = true;
+              state.audioContextHooked = typeof AC.prototype.setSinkId === 'function';
             }}
 
-            // MutationObserver catches dynamically swapped SPA <video> nodes.
+            // MutationObserver catches dynamically swapped SPA <video>/<audio> nodes.
             const startObserver = () => {{
               const root = document.documentElement || document;
               const mo = new MutationObserver(muts => {{
                 for (const m of muts) {{
                   for (const n of m.addedNodes) {{
                     if (n && n.nodeType === 1) {{
-                      if (n.matches && n.matches('video,audio')) routeMediaEl(n);
-                      if (n.querySelectorAll) n.querySelectorAll('video,audio').forEach(routeMediaEl);
+                      if (n.matches && n.matches('video,audio')) {{
+                        rememberDesiredMuted(n);
+                        if (!isElementBound(n)) {{ try {{ n.muted = true; }} catch (_e) {{}} }}
+                        routeMediaEl(n);
+                      }}
+                      if (n.querySelectorAll) {{
+                        n.querySelectorAll('video,audio').forEach(el => {{
+                          rememberDesiredMuted(el);
+                          if (!isElementBound(el)) {{ try {{ el.muted = true; }} catch (_e) {{}} }}
+                          routeMediaEl(el);
+                        }});
+                      }}
                     }}
                   }}
                 }}
@@ -777,11 +960,20 @@ class CDPClient:
             }}
           }}
 
-          // Bind any already-present media elements immediately.
-          return resolveSink(true).then(async () => {{
+          // Bind any already-present media elements immediately (pausing first if unrouted).
+          return resolveSink(true).then(async (sinkId) => {{
             const els = Array.from(document.querySelectorAll('video,audio'));
             for (const el of els) {{
-              await routeMediaEl(el);
+              rememberDesiredMuted(el);
+              if (!sinkId) {{
+                blockElement(el, state.lastError || 'target_sink_not_found');
+              }} else {{
+                if (!isElementBound(el)) {{
+                  try {{ el.muted = true; }} catch (_e) {{}}
+                  try {{ if (!el.paused) el.pause(); }} catch (_e) {{}}
+                }}
+                await routeMediaEl(el);
+              }}
             }}
             return state;
           }});
@@ -808,11 +1000,17 @@ class CDPClient:
               playbackRate: v.playbackRate || 1,
               paused: Boolean(v.paused),
               ended: Boolean(v.ended),
+              seeking: Boolean(v.seeking),
               muted: Boolean(v.muted),
               volume: typeof v.volume === 'number' ? v.volume : 1,
               readyState: v.readyState || 0,
+              networkState: v.networkState || 0,
+              totalVideoFrames: (typeof v.getVideoPlaybackQuality === 'function'
+                ? (v.getVideoPlaybackQuality().totalVideoFrames || 0)
+                : (v.webkitDecodedFrameCount || 0)),
               sinkBound: Boolean(v.__hduSinkBound),
               hasSinkId: Boolean(v.sinkId && v.sinkId !== ''),
+              sinkIdMatched: Boolean(window.__hduSinkState && window.__hduSinkState.sinkId && v.sinkId === window.__hduSinkState.sinkId),
             };
           });
           return {
@@ -984,6 +1182,12 @@ class CDPClient:
           }}
 
           res.videoRates = Array.from(document.querySelectorAll('video')).map(v => v.playbackRate || 1);
+          res.layoutVerified = Boolean(cfg.layout !== '双屏' || (res.layoutClicked && res.splitClicked));
+          res.channelVerified = Boolean(!cfg.channel || res.channelClicked);
+          res.speedVerified = Boolean(
+            cfg.speed === null
+            || (res.videoRates.length > 0 && res.videoRates.every(r => Math.abs(r - cfg.speed) <= 0.05))
+          );
           return res;
         }})()
         """

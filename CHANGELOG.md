@@ -2,6 +2,23 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [2.4.0] - 2026-12-30
+### Added
+- **Offline read-only course auditor (`audit`)** in `core/audit.py`: separates audio integrity, timeline coverage, and note link checks, safely migrates legacy absolute paths while rejecting `../` traversal, caches unchanged sessions, selects offline representative slides (retaining 100% cited images), and emits `audit.json` + `待复核.md`.
+- **Segmented dual-time timeline & offline player (`timeline`)** in `core/timeline.py`: preserves playback order (never sorts globally by lecture time), splits on rollbacks/jumps/pauses/stationary tails, computes union coverage, returns all candidates for rewatched moments, and writes zero-CDN XSS-escaped `review.html` with 3s pre-roll seeking.
+- **Evidence-backed reading plan & validator (`read-plan`, `check-notes`)** in `core/notes_check.py`: plans active audio windows excluding verified silent tails, verifies local links, window coverage, strong-claim evidence backing, `<details>` spoiler safety, and source fingerprint staleness.
+- **Pure-Python capture state & versioned run storage** in `core/capture_state.py`: `PlaybackProgressTracker` (injectable clock, nudge-proof stall recovery, 10s near-end window, 15s CDP disconnect abort), `allocate_worker_sinks`, unified `evaluate_capture_status`, and atomic `runs/<run_id>/` + `current.json` pointer updates.
+- **CLI flags**: `--current-page`, `--strict-sink`, `--legacy-flat`; lazy-imports Win32/PyAudio/Chrome so offline commands run on pure stdlib.
+- **9 new tests** in `tests/test_v24_suite.py` (including Windows headless Chrome B1 fail-closed autoplay blocking E2E).
+
+### Fixed
+- **B1 fail-closed audio routing**: `install_audio_sink_hook()` keeps media muted and paused when `setSinkId` fails, is denied, or target sink is missing; hooks native `autoplay`/capture-phase `play`/`playing` and `AudioContext.resume()`; pre-installs on `about:blank` before navigation.
+- **B2/B5 audio isolation & failure reporting**: `--strict-sink` forbids cross-worker fallback; `VirtualLoopbackRecorder` tracks dropped frames/chunks, input overflows, structured `silence_spans`, drains `ffmpeg` stderr asynchronously, captures exit code and drain timeout, and reports `audio_ok`.
+- **B3/B6 session verification & exit codes**: numeric `--session` verifies selection on HDU unless `--current-page` is passed; `wait_for_videos` failure aborts with `video_not_ready` (gracefully degrading single-video rooms); child workers never unlink parent `stop_file`; stale manifests never mask batch `select_failed`; failures return non-zero exit codes.
+- **B4 stall recovery**: runs independently of `readyState >= 2`; synthetic `+0.25s` nudge seeks no longer reset stall timers or nudge counts.
+- **Vision & performance**: `WindowHealthMonitor` stops flagging static PPT slides as `fallback_v3` in CDP mode and logs recoverable anomaly intervals; `SlideDeduplicator` preserves 1-frame pre-flip ink annotations and adds OSD clock masking + source classification; `BlackboardTracker` caches temporal median across unchanged frame windows (~50% fewer median ops, bit-identical output).
+- **Test gap**: `test_11` now creates a real `>10KB` `audio.mp3` file for its completed fixture and verifies missing-audio directories return `False`.
+
 ## [2.3.4] - 2026-12-29
 ### Added
 - **Near-end auto-stop**: stops cleanly with `stop_reason = "video_ended"` once a lecture pauses/freezes within the last `6.0s` of `duration` (`>= 60s`) for `>= 4.0s`, eliminating silent trailing tails on players that pause 2 seconds before `ended`.

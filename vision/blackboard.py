@@ -132,6 +132,21 @@ def compute_temporal_median(frames: list[Image.Image]) -> Image.Image:
     return Image.fromarray(out, mode="RGB")
 
 
+def is_whiteboard_frame(
+    camera_img: Image.Image,
+    crop_box: tuple[int, int, int, int],
+) -> bool:
+    """Return True for light-background dry-erase whiteboards with dark ink strokes."""
+    cropped = camera_img.crop(crop_box)
+    small = cropped.convert("RGB").resize((160, 100), Image.Resampling.BILINEAR)
+    arr = np.asarray(small, dtype=np.float32)
+    luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    light_bg = float(((luma >= 155.0) & (chroma <= 35.0)).mean())
+    dark_ink = float((luma <= 105.0).mean())
+    return light_bg >= 0.45 and 0.004 <= dark_ink <= 0.30
+
+
 def is_chalkboard_frame(
     camera_img: Image.Image,
     crop_box: tuple[int, int, int, int],
@@ -335,6 +350,24 @@ class BlackboardTracker:
         self._locked_bbox: tuple[int, int, int, int] | None = None
         self._locked_cam_size: tuple[int, int] | None = None
         self._scene_frames: list[tuple[float, Image.Image]] = []
+        self._cached_median_key: tuple[int, ...] | None = None
+        self._cached_median_img: Image.Image | None = None
+
+    def _get_cached_median(self) -> Image.Image:
+        """Compute temporal median once per unchanged `_scene_frames` snapshot."""
+        key = tuple(id(im) for _, im in self._scene_frames)
+        if self._cached_median_img is None or self._cached_median_key != key:
+            self._cached_median_img = compute_temporal_median([im for _, im in self._scene_frames])
+            self._cached_median_key = key
+        return self._cached_median_img
+
+    def _clear_scene(self) -> None:
+        self._scene_frames = []
+        self._prev_median_thumb = None
+        self._stable_streak = 0
+        self._scene_change_streak = 0
+        self._cached_median_key = None
+        self._cached_median_img = None
 
     def _maybe_save(
         self,
@@ -369,7 +402,7 @@ class BlackboardTracker:
 
     def _flush_scene(self, trigger: str) -> BlackboardRecord | None:
         if len(self._scene_frames) >= self.min_median_frames:
-            med_img = compute_temporal_median([im for _, im in self._scene_frames])
+            med_img = self._get_cached_median()
             ts = self._scene_frames[-1][0]
             return self._maybe_save(
                 med_img, ts, trigger=trigger, frames_merged=len(self._scene_frames)
@@ -424,10 +457,7 @@ class BlackboardTracker:
         if self._prev_thumb is not None:
             raw_mad = float(np.abs(thumb - self._prev_thumb).mean())
             if _detect_camera_pan(self._prev_thumb, thumb):
-                self._scene_frames = []
-                self._prev_median_thumb = None
-                self._stable_streak = 0
-                self._scene_change_streak = 0
+                self._clear_scene()
                 self._prev_thumb = thumb
                 self._last_stable_raw = bb_crop.copy()
                 self._last_stable_ts = lecture_ts
@@ -438,25 +468,24 @@ class BlackboardTracker:
 
         flushed: BlackboardRecord | None = None
         if len(self._scene_frames) >= self.min_median_frames:
-            cur_med = compute_temporal_median([im for _, im in self._scene_frames])
+            cur_med = self._get_cached_median()
             m = compute_slide_metrics(cur_med, bb_crop)
             if m["ssim_mean"] < self.scene_change_ssim_min:
                 self._scene_change_streak += 1
                 if self._scene_change_streak >= 2:
                     flushed = self._flush_scene(trigger="scene_change")
-                    self._scene_frames = []
-                    self._prev_median_thumb = None
-                    self._stable_streak = 0
-                    self._scene_change_streak = 0
+                    self._clear_scene()
             else:
                 self._scene_change_streak = 0
 
         self._scene_frames.append((lecture_ts, bb_crop.copy()))
         if len(self._scene_frames) > self.median_window:
             self._scene_frames.pop(0)
+        self._cached_median_key = None
+        self._cached_median_img = None
 
         if len(self._scene_frames) >= self.min_median_frames:
-            med_img = compute_temporal_median([im for _, im in self._scene_frames])
+            med_img = self._get_cached_median()
             self._last_stable_raw = med_img
             self._last_stable_ts = lecture_ts
             med_thumb = np.asarray(
