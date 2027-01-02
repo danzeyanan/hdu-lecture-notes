@@ -36,9 +36,10 @@ stop.flag
 .DS_Store
 Thumbs.db
 
-# Local media regression suites
+# Local regression suites
 /tests/test_media_http.py
 /tests/test_v30_mp4_ingest.py
 /tests/test_waveguide_contract.py
 /tests/test_notes_personal.py
 /tests/test_v33_suite.py
+/tests/test_clean_workflow.py

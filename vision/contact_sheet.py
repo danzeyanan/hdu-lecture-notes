@@ -280,6 +280,7 @@ def filter_slides_for_sheets(
             "raw": 0,
             "kept": 0,
             "video_collapsed": 0,
+            "transient_dropped": 0,
             "step_folded": 0,
             "revisit_deduped": 0,
         }
@@ -295,6 +296,7 @@ def filter_slides_for_sheets(
             "raw": raw_n,
             "kept": 0,
             "video_collapsed": 0,
+            "transient_dropped": 0,
             "step_folded": 0,
             "revisit_deduped": 0,
         }
@@ -366,6 +368,58 @@ def filter_slides_for_sheets(
                 continue
         pass1.extend(pairs[i:j])
         i = j
+
+    # Pass 1.5: Drop <3s transient frames ONLY when visually confirmed as transition/blank/chrome/UI-overlay.
+    from vision.slide_dedup import (
+        analyze_frame_diff,
+        is_black_transition_frame,
+        is_desktop_or_editor_chrome,
+        is_pillarboxed_slide,
+    )
+
+    transient_dropped = 0
+    if len(pass1) >= 3:
+        pass1_filtered: list[tuple[dict[str, Any], np.ndarray]] = []
+        n1 = len(pass1)
+        has_pillarbox = sum(1 for _, a in pass1 if is_pillarboxed_slide(a)) >= max(2, n1 // 3)
+
+        def _is_settled(meta: dict[str, Any]) -> bool:
+            fc_n = int(meta.get("frame_count") or 0)
+            if fc_n >= 2:
+                return True
+            ts0 = meta.get("t_start")
+            ts1 = meta.get("t_end")
+            if ts0 is not None and ts1 is not None:
+                return max(0.0, float(ts1) - float(ts0)) >= 8.0
+            return False
+
+        for k, (cur_s, cur_arr) in enumerate(pass1):
+            ts0 = cur_s.get("t_start")
+            ts1 = cur_s.get("t_end")
+            has_ts = ts0 is not None and ts1 is not None
+            if not has_ts or protected(cur_s) or cur_s.get("_video_rep"):
+                pass1_filtered.append((cur_s, cur_arr))
+                continue
+            dwell = max(0.0, float(ts1) - float(ts0))
+            fc = int(cur_s.get("frame_count") or 0)
+            if dwell < 3.0 and fc <= 1:
+                left_ok = k > 0 and _is_settled(pass1[k - 1][0])
+                right_ok = (k + 1) < n1 and _is_settled(pass1[k + 1][0])
+                if left_ok or right_ok:
+                    is_visual_junk = (
+                        is_black_transition_frame(cur_arr)
+                        or is_desktop_or_editor_chrome(cur_arr, has_pillarbox_baseline=has_pillarbox)
+                        or float(cur_arr.std()) < 12.0
+                    )
+                    if not is_visual_junk and left_ok:
+                        is_visual_junk = bool(analyze_frame_diff(pass1[k - 1][1], cur_arr).get("is_ui_overlay"))
+                    if not is_visual_junk and right_ok:
+                        is_visual_junk = bool(analyze_frame_diff(pass1[k + 1][1], cur_arr).get("is_ui_overlay"))
+                    if is_visual_junk:
+                        transient_dropped += 1
+                        continue
+            pass1_filtered.append((cur_s, cur_arr))
+        pass1 = pass1_filtered
 
     # Pass 2: Strict-subset progressive-step folding
     pass2: list[tuple[dict[str, Any], np.ndarray]] = []
@@ -454,10 +508,122 @@ def filter_slides_for_sheets(
         "raw": raw_n,
         "kept": len(kept_slides),
         "video_collapsed": video_collapsed,
+        "transient_dropped": transient_dropped,
         "step_folded": step_folded,
         "revisit_deduped": revisit_deduped,
     }
     return kept_slides, stats
+
+
+def _referenced_blackboard_indices(run_dir: Path) -> set[int]:
+    """Collect cited blackboard indices from local notes.md and workspace notes/ (never opens note paths)."""
+    import re
+
+    from core.notes_linker import referenced_assets_for_course
+
+    found: set[int] = set()
+    session_dir = run_dir.parent.parent if run_dir.parent.name == "runs" else run_dir
+    course_dir = session_dir.parent
+    s_key = session_dir.name.upper()
+
+    for local_md in (run_dir / "notes.md", session_dir / "notes.md"):
+        if local_md.is_file() and not local_md.is_symlink():
+            txt = local_md.read_text(encoding="utf-8-sig").replace("\\", "/")
+            for x in re.findall(r"blackboard/bb_(\d+)(?:_enhanced|_raw)?\.png", txt, re.IGNORECASE):
+                found.add(int(x))
+
+    if course_dir.parent.name == "sessions":
+        notes_dir = course_dir.parent.parent / "notes"
+        if notes_dir.is_dir():
+            refs = referenced_assets_for_course(notes_dir, course_dir, include_links=False)
+            found.update(refs.get("blackboard", {}).get(s_key, set()))
+    return found
+
+
+def filter_blackboard_for_sheets(
+    boards: list[dict[str, Any]],
+    run_dir: Path,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Non-destructive pure-NumPy blackboard filter: drop blank boards and near-identical duplicates."""
+    from core.audit import resolve_session_relpath
+    from vision.slide_dedup import compute_slide_metrics, to_canonical_rgb
+
+    raw_n = len(boards)
+    if raw_n == 0:
+        return [], {"raw": 0, "kept": 0, "blank_dropped": 0, "dup_dropped": 0}
+
+    cited = _referenced_blackboard_indices(run_dir)
+
+    def protected(b: dict[str, Any]) -> bool:
+        return int(b.get("index", 0)) in cited
+
+    entries: list[tuple[dict[str, Any], Path]] = []
+    for b in boards:
+        rel = str(b.get("enhanced_path") or b.get("path") or b.get("raw_path") or "")
+        resolved, _ = resolve_session_relpath(run_dir, rel)
+        if resolved is not None and resolved.is_file():
+            entries.append((dict(b), resolved))
+
+    if not entries:
+        return [], {"raw": raw_n, "kept": 0, "blank_dropped": 0, "dup_dropped": 0}
+
+    def _load_thumb(path: Path) -> np.ndarray:
+        with Image.open(path) as im:
+            return to_canonical_rgb(im)
+
+    paths = [p for _, p in entries]
+    if len(paths) > 8:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            thumbs = list(pool.map(_load_thumb, paths))
+    else:
+        thumbs = [_load_thumb(p) for p in paths]
+
+    # Pass 1: Drop near-blank / empty boards (uniform background with negligible chalk/ink)
+    pass1: list[tuple[dict[str, Any], np.ndarray]] = []
+    blank_dropped = 0
+    for (b_meta, _), arr in zip(entries, thumbs):
+        if protected(b_meta):
+            pass1.append((b_meta, arr))
+            continue
+        bg = np.median(arr.reshape(-1, 3), axis=0)
+        d = np.abs(arr - bg)
+        dist = np.maximum(np.maximum(d[:, :, 0], d[:, :, 1]), d[:, :, 2])
+        fg_ratio = float((dist > 45.0).mean())
+        p98 = float(np.percentile(dist, 98.0))
+        if fg_ratio < 0.005 or p98 < 60.0:
+            blank_dropped += 1
+            continue
+        pass1.append((b_meta, arr))
+
+    # Pass 2: Dedup near-identical boards (triangle-inequality block-mean lower bound + masked SSIM/MAD)
+    signatures = np.empty((len(pass1), 300), dtype=np.float32)
+    kept: list[tuple[dict[str, Any], np.ndarray]] = []
+    dup_dropped = 0
+    for cur_b, arr_b in pass1:
+        h, w, _ = arr_b.shape
+        sig = arr_b.reshape(10, h // 10, 10, w // 10, 3).mean(axis=(1, 3)).ravel()
+        is_dup = False
+        if kept and not protected(cur_b):
+            lower_bounds = np.abs(signatures[: len(kept)] - sig).mean(axis=1)
+            for idx in np.flatnonzero(lower_bounds <= 5.501):
+                _, arr_a = kept[idx]
+                m = compute_slide_metrics(arr_a, arr_b, mask_osd=True)
+                if m["ssim_mean"] >= 0.90 and m["mad"] <= 4.0:
+                    is_dup = True
+                    break
+        if is_dup:
+            dup_dropped += 1
+            continue
+        signatures[len(kept)] = sig
+        kept.append((cur_b, arr_b))
+
+    kept_boards = [b for b, _ in kept]
+    return kept_boards, {
+        "raw": raw_n,
+        "kept": len(kept_boards),
+        "blank_dropped": blank_dropped,
+        "dup_dropped": dup_dropped,
+    }
 
 
 def build_overview(manifest: dict[str, Any], run: Path, out_dir: Path, name: str) -> str | None:

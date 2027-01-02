@@ -10,24 +10,43 @@
 | `ingest` | 用 FFmpeg 处理一到两路本地 MP4，提取音频并生成课件和板书 | 已有原视频或需要离线复测 |
 | `record` | 在专用浏览器播放，使用虚拟声卡与窗口截图或 CDP 截图 | 允许录制且无法直接处理 MP4 的回放 |
 
-## 已有材料，直接写笔记
+## 已有材料，直接写笔记（5 步主线）
 
-优先复用现有笔记和课件。需要把录播交给模型整理时，用 `pack` 在独立目录生成上传包。默认每批 4 节，每节包含 PDF 拼图和可用的录音，较大的文件会分段。先看 `INDEX.md` 确认实际导出的内容。仅浏览主题时用 `--format overview`。
+日常只需 5 个命令：`launch` → `fetch` → `pack` → `link-notes` → `clean`。其余命令（`ingest`、`record`、`handoff`、`sheets`、`status`、`audit`、`timeline`、`read-plan`、`check-notes`）全部保留作高级/兜底/审计用途。
+
+需要把录播交给模型整理时，用 `pack --course` 自动从 `sessions/<课程名>` 导出到 `exports/<课程名>`（默认精简 PDF 合页 + ≤9.8 MB 音频 + 跳过空教室 + `INDEX.md` 核对表）。仅浏览主题时用 `--format overview`。
 
 ```powershell
-.\.venv\Scripts\python.exe .\hdu_capture.py pack --course-dir '.\sessions\光波导原理与器件' --out-dir '.\exports\waveguide' --format pdf --clean --skip-empty
+.\.venv\Scripts\python.exe .\hdu_capture.py pack --course "光波导原理与器件"
 $preview = Join-Path $env:TEMP ('hdu_' + [guid]::NewGuid().ToString('N'))
-.\.venv\Scripts\python.exe .\hdu_capture.py pack --course-dir '.\sessions\光波导原理与器件' --out-dir $preview --format overview
+.\.venv\Scripts\python.exe .\hdu_capture.py pack --course "光波导原理与器件" --out-dir $preview --format overview
 ```
 
-单节可将 `--course-dir` 换成 `--session-dir` 并指向该节目录。图上的 P、B 对应课件和板书编号，星号标识批注候选。公式和例题回到原图核对，缺步骤时按时间听附近原声。发现某道例题缺图或模糊时，可用 `fetch --time-range 00:05-04:10 --ppt-interval 1 --no-blackboard --no-audio` 局部补采高清原图（不改写完整节次的 `current.json`）。
+单节可将 `--course` 换成 `--session-dir` 并指定 `--out-dir`。图上的 P、B 对应课件和板书编号，星号标识批注候选。公式和例题回到原图核对，缺步骤时按时间听附近原声。发现某道例题缺图或模糊时，可用 `fetch --time-range 00:05-04:10 --ppt-interval 1 --no-blackboard --no-audio` 局部补采高清原图（不改写完整节次的 `current.json`）。
 
-### 复用和保护原始材料
+### 复用、独立打包与生命周期清理
 
 - 批量导出默认折叠视频片段、逐步演示和相似回访页。带批注标记的页面、节次 `notes.md` 引用的原图和页码区间、课程笔记里的 `[S01|P03]` 等明确引用会保留。可在 `pack_manifest.json` 中查看 `kept_indices`。核对推导过程可用 `--no-clean` 导出全部可读图页。
-- `sheets --clean` 写到节次的 `sheets_clean/`，保留原来 `sheets/` 的编号与清单。短暂静音只提示复核。有声单页课和有板书的课程不会单凭页数被 `pack --skip-empty` 跳过。
+- `fetch` 默认 `--no-sheets`（不再顺手写散装 `sheets/*.png`），`pack --format pdf/png` 会在缺失预建拼图时自动按需重建。`sheets --clean` 写到节次的 `sheets_clean/`，保留原来 `sheets/` 的编号与清单。
 - 重复使用同一导出目录时，程序校验音频来源、处理参数和输出内容。应用 `--force` 可强制重新导出音频。建议不同课程分别使用独立目录。
-- `link-notes` 生成的链接会访问本机原图和录音。上传包不能替代源文件备份。请保留 `sessions/`。
+- **打包笔记与回听页**。用 `link-notes` 把引用的课件和板书复制到 `notes/_assets/<课程名>/`。短标按当前版本解析，已有图片链接保留原版。遇到缺图会保留引用，`--check` 会报告失败。默认生成 `*_linked.md` 副本，`--in-place` 更新原讲义，并只清理笔记已不再引用的回听页。分批底稿和速查卡不会被改写。
+
+```powershell
+.\.venv\Scripts\python.exe .\hdu_capture.py link-notes --course "光波导原理与器件" --in-place --bundle-assets --check
+```
+
+## 清理本地材料
+
+`clean` 默认只预览，确认清单后加 `--apply` 执行。Windows 默认移入回收站。
+
+- `staging` 清理本课在 `exports/` 和 `gemini_upload/` 下的临时上传包。
+- `slim` 还会清理未引用的拼图、有增强副本的原始板书、失败旧版本和测试片段。默认保留当前版本的音频、全部课件和增强板书。加 `--prune-uncited` 才会清理清单中未引用且无批注的课件。清单损坏会中止操作。
+- `archive` 回收整门课的 `sessions/<课程名>/`。先用 `link-notes --course "<课程名>" --in-place --bundle-assets --detach-audio --check` 把图片打包到笔记目录并将回听链接转为时间标记。课程目录仍有 Markdown，或笔记、草稿、副本仍链接课程文件或回听页时，`--force` 也无法归档。
+
+```powershell
+.\.venv\Scripts\python.exe .\hdu_capture.py clean --course "光波导原理与器件" --stage slim
+.\.venv\Scripts\python.exe .\hdu_capture.py clean --course "光波导原理与器件" --stage slim --apply
+```
 
 ## 如何核算稀疏采集的流量
 
@@ -45,9 +64,9 @@ $preview = Join-Path $env:TEMP ('hdu_' + [guid]::NewGuid().ToString('N'))
 
 ## 环境
 
-- Python 3.11+。`audit`、`timeline`、`read-plan` 和 `check-notes` 可在 Windows 或 WSL 中运行。基础离线检查只需 Python 标准库。
+- Python 3.11+。`audit`、`timeline`、`read-plan`、`check-notes`、`link-notes` 和 `clean` 可在 Windows 或 WSL 中运行，全部仅依赖 Python 标准库。
 - 把 `ffmpeg` 和 `ffprobe` 放在 `PATH` 中，供 MP4 提取、编码和音频深度检查使用。
-- 在线操作使用 Windows 上的专用 Chrome 或 Edge。`fetch` 从媒体文件提取音频，`ingest` 无需浏览器。当前 `launch` 启动时仍会查找空闲虚拟声卡，`record` 需要虚拟声卡做环回录音。
+- 在线操作使用 Windows 上的专用 Chrome 或 Edge。`fetch` 从媒体文件提取音频，`ingest` 无需浏览器。无虚拟声卡时 `launch` 仅温和提示，不影响 `fetch`；只有 `record` 需要虚拟声卡做环回录音。
 
 ## 安装
 
@@ -119,7 +138,7 @@ $sessionDir = Join-Path $courseDir 'S01'
 .\.venv\Scripts\python.exe .\hdu_capture.py audit --course-dir $courseDir --report-dir (Join-Path $root 'audit') --deep-audio
 .\.venv\Scripts\python.exe .\hdu_capture.py timeline --session-dir $sessionDir --out-dir (Join-Path $root 'timeline')
 .\.venv\Scripts\python.exe .\hdu_capture.py read-plan --session-dir $sessionDir --out-dir (Join-Path $root 'plan')
-.\.venv\Scripts\python.exe .\hdu_capture.py check-notes --target-dir (Join-Path $root 'notes') --source-root $root
+.\.venv\Scripts\python.exe .\hdu_capture.py check-notes --profile personal --target-dir (Join-Path $root 'notes') --source-root $root
 ```
 
 ## 配套 AI 复习 Skill

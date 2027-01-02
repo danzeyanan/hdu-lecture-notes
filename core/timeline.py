@@ -510,6 +510,7 @@ def generate_review_html(
     slides: list[dict[str, Any]] | None = None,
     blackboard: list[dict[str, Any]] | None = None,
     preroll_sec: float = 3.0,
+    subtitle_note: str = "",
 ) -> Path:
     """Generate a minimalist self-contained offline HTML5 review player (no autoplay, no CDN)."""
     out_path = Path(out_path)
@@ -525,6 +526,8 @@ def generate_review_html(
         f"版本：{capture_id} ｜ 有效覆盖：{cov_pct}（{format_mmss(cov.get('covered_lecture_sec'))} / "
         f"{format_mmss(timeline.get('duration'))}）｜ 尾段静止：{tail_s:.1f}s ｜ 回退次数：{len(rollbacks)}"
     )
+    if subtitle_note:
+        note_line = f"{note_line} ｜ {subtitle_note}"
 
     ev_rows_html: list[str] = []
     for item in evidence_items or []:
@@ -579,7 +582,7 @@ def generate_review_html(
         link_html = (
             f'<a href="{html.escape(img_rel, quote=True)}" target="_blank">打开原图</a>'
             if img_rel
-            else ""
+            else "—"
         )
         slide_rows_html.append(
             f'<tr><td>#{idx:02d}</td><td>{format_mmss(t0)}–{format_mmss(t1)}</td>'
@@ -606,7 +609,7 @@ def generate_review_html(
         link_html = (
             f'<a href="{html.escape(img_rel, quote=True)}" target="_blank">打开板书</a>'
             if img_rel
-            else ""
+            else "—"
         )
         bb_rows_html.append(
             f'<tr><td>BB#{idx:02d}</td><td>{format_mmss(t0)}–{format_mmss(t1)}</td>'
@@ -722,6 +725,11 @@ def generate_review_html(
   const audio = document.getElementById('player');
   const posEl = document.getElementById('cur-pos');
   const tl = JSON.parse(document.getElementById('tl-data').textContent || '{{}}');
+
+  audio.addEventListener('error', () => {{
+    posEl.textContent = '本地录音未找到（可能已在考后归档）；文本与引用原图仍可离线查看。';
+    posEl.style.color = '#b45309';
+  }});
 
   function fmt(s) {{
     const x = Math.max(0, Number(s) || 0);

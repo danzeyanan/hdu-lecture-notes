@@ -11,8 +11,8 @@ Handles:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import time
+from ctypes import wintypes
 from typing import Any
 
 import numpy as np

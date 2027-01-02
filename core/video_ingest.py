@@ -1044,6 +1044,7 @@ def ingest_lecture_videos(
     run_id: str | None = None,
     legacy_flat: bool = False,
     videos_kept: bool = False,
+    build_sheets: bool = True,
 ) -> dict[str, Any]:
     """Ingest 1 or 2 lecture MP4 files directly into a v3.0 versioned session folder."""
     from vision.blackboard import BlackboardTracker
@@ -1053,10 +1054,11 @@ def ingest_lecture_videos(
     actual_run_id = run_id or VersionedRunStore.make_run_id()
     if legacy_flat:
         artifact_dir = s_dir
-        for sub in ("slides", "blackboard", "sheets"):
+        subdirs = ("slides", "blackboard", "sheets") if build_sheets else ("slides", "blackboard")
+        for sub in subdirs:
             (artifact_dir / sub).mkdir(parents=True, exist_ok=True)
     else:
-        artifact_dir = VersionedRunStore.prepare_run_dir(s_dir, actual_run_id)
+        artifact_dir = VersionedRunStore.prepare_run_dir(s_dir, actual_run_id, create_sheets=build_sheets)
 
     slides_dir = artifact_dir / "slides"
     bb_dir = artifact_dir / "blackboard"
@@ -1234,7 +1236,10 @@ def ingest_lecture_videos(
             "videos_kept": bool(videos_kept),
         },
     }
-    sheets = _rebuild_sheets(artifact_dir, manifest)
+    if build_sheets:
+        sheets = _rebuild_sheets(artifact_dir, manifest)
+    else:
+        sheets = {"ppt_sheets": [], "bb_sheets": []}
     manifest["sheets"] = sheets
 
     verdict = evaluate_capture_status(manifest, artifact_dir)

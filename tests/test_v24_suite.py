@@ -7,7 +7,6 @@ Test 10 runs headless Chrome on Windows to prove B1 fail-closed autoplay blockin
 from __future__ import annotations
 
 import http.server
-import io
 import json
 import os
 import shutil
@@ -21,12 +20,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-import numpy as np
 from PIL import Image, ImageDraw
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.audit import audit_course, resolve_session_relpath, select_representative_slides
 from core.capture_state import (
@@ -49,6 +46,7 @@ from vision import blackboard
 from vision.slide_dedup import SlideDeduplicator, classify_video_source, compute_slide_metrics
 from vision.win32_capture import WindowHealthMonitor
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEST_OUT_DIR = PROJECT_ROOT / "tests" / "_artifacts"
 _IS_CI = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
 

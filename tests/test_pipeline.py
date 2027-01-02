@@ -13,7 +13,6 @@ Tests:
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import http.server
 import json
 import os
@@ -26,17 +25,16 @@ import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
-
-from unittest import mock
 import warnings
+from ctypes import wintypes
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from audio import loopback_recorder
 from browser.cdp_bridge import (
@@ -48,7 +46,8 @@ from browser.cdp_bridge import (
     find_page_target,
     launch_hdu_browser,
 )
-from hdu_capture import _is_session_completed, main as cli_main, parse_session_list
+from hdu_capture import _is_session_completed, parse_session_list
+from hdu_capture import main as cli_main
 from vision.blackboard import (
     BlackboardTracker,
     _detect_camera_pan,
@@ -71,6 +70,7 @@ _REAL_SHOTS_ENV = os.environ.get("HDU_REAL_SHOTS_DIR", "").strip()
 REAL_SHOTS_DIR = Path(_REAL_SHOTS_ENV) if _REAL_SHOTS_ENV else None
 # Empirically measured full PPT pane in the 1024x969 HDU player screenshots
 ENLARGED_PPT_BOX = (94, 367, 497, 669)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEST_OUT_DIR = PROJECT_ROOT / "tests" / "_artifacts"
 _IS_CI = os.environ.get("CI", "").lower() in ("1", "true", "yes") or sys.platform != "win32"
 _KEEP_ARTIFACTS = os.environ.get("HDU_KEEP_TEST_ARTIFACTS", "").strip() == "1"
@@ -177,9 +177,9 @@ class _CoverWindow:
             wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
         ]
         user32.CreateWindowExW.restype = wintypes.HWND
-        l, t, r, b = self.rect
-        x, y = max(0, l - 30), max(0, t - 30)
-        w, h = (r - l) + 60, (b - t) + 60
+        left, top, right, bottom = self.rect
+        x, y = max(0, left - 30), max(0, top - 30)
+        w, h = (right - left) + 60, (bottom - top) + 60
         hwnd = user32.CreateWindowExW(
             0x00000008 | 0x08000000 | 0x00000080,  # TOPMOST | NOACTIVATE | TOOLWINDOW
             "Static",
@@ -341,7 +341,10 @@ class PipelineTests(unittest.TestCase):
 
         # Resolution invariance (1.5x scale)
         scale = 1.5
-        up = lambda im: im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.BICUBIC)
+
+        def up(im: Image.Image) -> Image.Image:
+            return im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.BICUBIC)
+
         self.assertEqual(classify_pair(compute_slide_metrics(up(s75), up(s83))), "same")
         self.assertEqual(classify_pair(compute_slide_metrics(up(s46), up(s75))), "flip")
         self.assertEqual(classify_pair(compute_slide_metrics(up(s75), up(s75_red))), "ink_update")
@@ -1089,7 +1092,10 @@ finally:
                 spec = np.abs(np.fft.rfft(arr * np.hanning(arr.size)))
                 freqs = np.fft.rfftfreq(arr.size, d=1.0 / 16000.0)
                 peak_freq = float(freqs[int(np.argmax(spec))])
-                band = lambda f0: float(spec[(freqs >= f0 - 20) & (freqs <= f0 + 20)].max())
+
+                def band(f0: float) -> float:
+                    return float(spec[(freqs >= f0 - 20) & (freqs <= f0 + 20)].max())
+
                 m440, m880 = band(440.0), band(880.0)
                 ratio_db = 20.0 * float(np.log10((m440 + 1e-6) / (m880 + 1e-6)))
                 return peak_freq, ratio_db, -ratio_db
@@ -1300,8 +1306,11 @@ video{width:760px;height:570px;} .control-popper{display:none;}</style></head><b
                 spec = np.abs(np.fft.rfft(arr * np.hanning(arr.size)))
                 freqs = np.fft.rfftfreq(arr.size, d=1.0 / 16000.0)
                 peak = float(freqs[int(np.argmax(spec))])
-                b = lambda f0: float(spec[(freqs >= f0 - 20) & (freqs <= f0 + 20)].max())
-                m440, m880 = b(440.0), b(880.0)
+
+                def band(f0: float) -> float:
+                    return float(spec[(freqs >= f0 - 20) & (freqs <= f0 + 20)].max())
+
+                m440, m880 = band(440.0), band(880.0)
                 iso = 20.0 * float(np.log10((m440 + 1e-6) / (m880 + 1e-6)))
                 return peak, iso, -iso
 

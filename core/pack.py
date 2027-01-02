@@ -391,6 +391,20 @@ def pack_course_for_multimodal(
             is_empty = _is_empty_session(manifest)
             ppt_raw_n = len(manifest.get("slides") or [])
             bb_raw_n = len(manifest.get("blackboard") or [])
+            existing_slides_n = sum(
+                1 for s in (manifest.get("slides") or [])
+                if resolve_session_relpath(run_dir, str(s.get("path") or ""))[0] is not None
+            )
+            existing_bb_n = sum(
+                1 for b in (manifest.get("blackboard") or [])
+                if resolve_session_relpath(run_dir, str(b.get("enhanced_path") or b.get("path") or b.get("raw_path") or ""))[0] is not None
+            )
+            missing_slides_n = max(0, ppt_raw_n - existing_slides_n)
+            missing_bb_n = max(0, bb_raw_n - existing_bb_n)
+            if missing_slides_n > 0:
+                flags.append(f"缺失 {missing_slides_n}/{ppt_raw_n} 张课件原图")
+            if missing_bb_n > 0:
+                flags.append(f"缺失 {missing_bb_n}/{bb_raw_n} 张板书原图")
 
             if skip_empty and is_empty:
                 _record_outputs(batch_dir, s_name, [], previous)
@@ -467,20 +481,34 @@ def pack_course_for_multimodal(
             sheet_count = 0
             sheet_files_desc = "0"
             kept_slides_n = ppt_raw_n
+            kept_bb_n = bb_raw_n
             filter_stats: dict[str, int] | None = None
-            rebuild_needed = fmt in ("pdf", "jpg") or clean_sheets or compact_sheets
+            bb_filter_stats: dict[str, int] | None = None
+            sheets_dir = run_dir / "sheets"
+            has_prebuilt_sheets = sheets_dir.is_dir() and any(sheets_dir.glob("*_sheet_*.png"))
+            rebuild_needed = (
+                fmt in ("pdf", "jpg")
+                or clean_sheets
+                or compact_sheets
+                or (("sheets" in manifest) and not has_prebuilt_sheets)
+            )
 
             if rebuild_needed:
                 from vision.contact_sheet import (
                     build_contact_sheet_images,
                     build_contact_sheets,
+                    filter_blackboard_for_sheets,
                     filter_slides_for_sheets,
                     save_sheets_pdf,
                 )
 
                 slides_list = list(manifest.get("slides") or [])
-                if clean_sheets and not compact_sheets and slides_list:
-                    slides_list, filter_stats = filter_slides_for_sheets(slides_list, run_dir)
+                bb_list = list(manifest.get("blackboard") or [])
+                if clean_sheets and not compact_sheets:
+                    if slides_list:
+                        slides_list, filter_stats = filter_slides_for_sheets(slides_list, run_dir)
+                    if bb_list:
+                        bb_list, bb_filter_stats = filter_blackboard_for_sheets(bb_list, run_dir)
                 elif compact_sheets and slides_list:
                     rep = select_representative_slides(manifest)
                     keep_idx = set(rep.get("kept_indices") or []) | referenced_slide_indices(run_dir)
@@ -488,7 +516,8 @@ def pack_course_for_multimodal(
                 ppt_items = _build_slide_items(slides_list, run_dir)
                 kept_slides_n = len(ppt_items)
                 kept_indices = [item["index"] for item in ppt_items]
-                bb_items = _build_bb_items(manifest.get("blackboard") or [], run_dir)
+                bb_items = _build_bb_items(bb_list, run_dir)
+                kept_bb_n = len(bb_items)
 
                 if fmt == "pdf":
                     ppt_imgs = build_contact_sheet_images(
@@ -556,8 +585,9 @@ def pack_course_for_multimodal(
                     sheet_files_desc = f"{sheet_count} png"
 
             status_note = "；".join(flags) if flags else "正常"
+            bb_cell = f"{bb_raw_n}→{kept_bb_n}" if (clean_sheets and rebuild_needed and not compact_sheets) else f"{bb_raw_n}"
             info_lines.append(
-                f"- {s_name}｜PPT {ppt_raw_n}→{kept_slides_n} 页｜板书 {bb_raw_n} 张｜音频 {len(audio_out_names)} 份｜{status_note}"
+                f"- {s_name}｜PPT {ppt_raw_n}→{kept_slides_n} 页｜板书 {bb_cell} 张｜音频 {len(audio_out_names)} 份｜{status_note}"
             )
             if flags:
                 warnings.append(f"{s_name}: {status_note}")
@@ -567,7 +597,7 @@ def pack_course_for_multimodal(
                 else "略过"
             )
             index_rows.append(
-                f"| `{s_name}` | {audio_cell} | {ppt_raw_n}→{kept_slides_n} | {bb_raw_n} | {sheet_files_desc} | {status_note} |"
+                f"| `{s_name}` | {audio_cell} | {ppt_raw_n}→{kept_slides_n} | {bb_cell} | {sheet_files_desc} | {status_note} |"
             )
             item_entry: dict[str, Any] = {
                 "session": s_name,
@@ -581,11 +611,16 @@ def pack_course_for_multimodal(
                 "sheets": sheet_count,
                 "slides": ppt_raw_n,
                 "kept_slides": kept_slides_n,
+                "missing_slides": missing_slides_n,
                 "blackboard": bb_raw_n,
+                "kept_blackboard": kept_bb_n,
+                "missing_blackboard": missing_bb_n,
                 "flags": flags,
             }
             if filter_stats is not None:
                 item_entry["filter_stats"] = filter_stats
+            if bb_filter_stats is not None:
+                item_entry["bb_filter_stats"] = bb_filter_stats
             batch_items.append(item_entry)
 
         if not flat_mode and fmt != "overview":

@@ -2255,6 +2255,7 @@ def ingest_sparse_streams(
     skip_empty_room: bool = True,
     time_range: tuple[float, float] | None = None,
     no_audio: bool = False,
+    build_sheets: bool = True,
 ) -> dict[str, Any]:
     """Sparse dual/single remote MP4 ingestion with bounded RAM, streaming decode & adaptive refinement."""
     import numpy as np
@@ -2393,10 +2394,11 @@ def ingest_sparse_streams(
                 raise ValueError("Time-range clips require a new run ID")
         if legacy_flat:
             artifact_dir = s_dir
-            for sub in ("slides", "blackboard", "sheets"):
+            subdirs = ("slides", "blackboard", "sheets") if build_sheets else ("slides", "blackboard")
+            for sub in subdirs:
                 (artifact_dir / sub).mkdir(parents=True, exist_ok=True)
         else:
-            artifact_dir = VersionedRunStore.prepare_run_dir(s_dir, actual_run_id)
+            artifact_dir = VersionedRunStore.prepare_run_dir(s_dir, actual_run_id, create_sheets=build_sheets)
 
         slides_dir = artifact_dir / "slides"
         bb_dir = artifact_dir / "blackboard"
@@ -3035,7 +3037,10 @@ def ingest_sparse_streams(
                 },
             },
         }
-        sheets = _rebuild_sheets(artifact_dir, manifest)
+        if build_sheets:
+            sheets = _rebuild_sheets(artifact_dir, manifest)
+        else:
+            sheets = {"ppt_sheets": [], "bb_sheets": []}
         manifest["sheets"] = sheets
 
         verdict = evaluate_capture_status(manifest, artifact_dir)

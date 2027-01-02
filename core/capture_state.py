@@ -612,9 +612,10 @@ class VersionedRunStore:
         return path
 
     @staticmethod
-    def prepare_run_dir(session_dir: Path, run_id: str) -> Path:
+    def prepare_run_dir(session_dir: Path, run_id: str, *, create_sheets: bool = True) -> Path:
         run_dir = Path(session_dir) / "runs" / run_id
-        for sub in ("slides", "blackboard", "sheets"):
+        subdirs = ("slides", "blackboard", "sheets") if create_sheets else ("slides", "blackboard")
+        for sub in subdirs:
             (run_dir / sub).mkdir(parents=True, exist_ok=True)
         return run_dir
 

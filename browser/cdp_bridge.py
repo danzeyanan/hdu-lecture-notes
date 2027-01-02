@@ -644,6 +644,7 @@ class CDPClient:
     def capture_screenshot_pil(self, fmt: str = "png"):
         """Capture the exact CSS viewport via CDP `Page.captureScreenshot`."""
         import io
+
         from PIL import Image
 
         res = self.send("Page.captureScreenshot", {"format": fmt})
