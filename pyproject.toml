@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdu-lecture-notes"
-version = "3.2.0"
+version = "3.3.0"
 description = "HDU Smart Classroom lecture notes from HTTP byte ranges, local MP4 files or background recording, with audio extraction, slide deduplication and blackboard enhancement."
 readme = "README.md"
 requires-python = ">=3.11"

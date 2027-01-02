@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 from core.timeline import build_timeline, format_mmss, load_session_manifest
 
-AUDIT_RULE_VERSION = "1.1.0"
+AUDIT_RULE_VERSION = "1.2.0"
 _KNOWN_SUBDIRS = ("slides", "blackboard", "sheets", "runs")
 _KNOWN_ROOT_FILES = ("audio.mp3", "notes.md", "manifest.json")
 _EXPLICIT_NO_VOD_RE = re.compile(r"暂无回放|暂无视频|暂未上传|未生成回放")
@@ -64,6 +64,15 @@ def resolve_session_relpath(session_dir: Path, raw_path: str) -> tuple[Path | No
     if not target.is_relative_to(s_dir):
         return None, "path_traversal"
     return (target, "ok_rel") if target.is_file() else (None, "missing")
+
+
+def resolve_audio_path(run_dir: Path, manifest: dict[str, Any]) -> Path | None:
+    """Use the active run even if a legacy manifest points to a previous absolute location."""
+    raw = str((manifest.get("audio") or {}).get("out_mp3_path") or "audio.mp3")
+    audio, _ = resolve_session_relpath(run_dir, raw)
+    if audio is None and raw != "audio.mp3":
+        audio, _ = resolve_session_relpath(run_dir, "audio.mp3")
+    return audio
 
 
 def select_representative_slides(
@@ -394,7 +403,6 @@ def _discover_session_names(course_dir: Path) -> list[str]:
 
 def _format_remediation(row: dict[str, Any]) -> tuple[str, str]:
     st = row["status"]
-    sid = row["id"]
     if st == "select_failed":
         return "未取得回放，原因待确认；可重新在已授权界面核查空状态", "确认界面确有可播视频后再排队；勿凭相邻节编写内容"
     if st == "no_vod_confirmed":
@@ -403,6 +411,10 @@ def _format_remediation(row: dict[str, Any]) -> tuple[str, str]:
         return "目录缺少 manifest.json（或仅残留空文件）", "重新录制或核实是否误删清单"
     if st == "missing_on_disk":
         return "历史队列记录存在但本地目录缺失", "确认目录是否被移动或需重新采集"
+    if row["stop_reason"] == "empty_room_skipped":
+        return "预检判定为空教室/无有效课容（已省流跳过）", "如需强行采集请加 --no-empty-room-skip"
+    if row["stop_reason"] == "time_range_clip":
+        return "局部时间段补采片段（不覆盖完整节次指针）", "按需对照补采时段查看高清原图或拼图"
     reasons = []
     remedies = []
     if row["stop_reason"] == "max_minutes_reached":
@@ -432,6 +444,15 @@ def _format_remediation(row: dict[str, Any]) -> tuple[str, str]:
         sc = row["slide_selection"]
         reasons.append(f"单帧图片较多（{sc['total']} 张，单帧 {sc['single_frame_total']} 张）")
         remedies.append(f"离线筛选后保留 {sc['kept']} 张代表帧，另核对引用缺失和批注")
+    if not reasons and st == "review":
+        tl = row.get("lecture_coverage") or {}
+        dur = float(tl.get("duration") or 0.0)
+        cov_s = float(tl.get("covered_lecture_sec") or 0.0)
+        cov_r = float(tl.get("audio_coverage_ratio") or tl.get("coverage_ratio") or 0.0)
+        shortfall = dur - cov_s if dur > 0.0 else 0.0
+        if 1.0 < shortfall <= 10.0:
+            reasons.append(f"音画尾差 {shortfall:.1f}s（音频覆盖 {cov_r * 100:.1f}%，常见于源封装微小起止偏移）")
+            remedies.append("通常无需补录，核对最后数秒无遗漏即可")
     return "；".join(reasons) or "待人工复核", "；".join(remedies) or "按受影响时段抽查"
 
 
@@ -560,6 +581,11 @@ def audit_course(
         expected_bytes = int(a_info.get("file_bytes") or 0)
         size_matches = mp3_exists and (expected_bytes == 0 or mp3_bytes == expected_bytes)
 
+        stop_reason = manifest.get("stop_reason")
+        is_empty_skipped = stop_reason == "empty_room_skipped"
+        is_time_clip = stop_reason == "time_range_clip"
+        audio_skipped = bool(a_info.get("skipped"))
+
         fast_probe = probe_audio_fast(resolved_mp3) if mp3_exists else {"verified": False, "status": "missing", "duration_s": None}
         deep_probe = probe_audio_deep(resolved_mp3) if (deep_audio and mp3_exists) else None
 
@@ -573,30 +599,35 @@ def audit_course(
                 tail_quiet_s = 0.0
 
         issues: list[str] = []
-        if not mp3_exists:
-            issues.append("mp3_missing")
-        elif mp3_bytes < 10_000:
-            issues.append(f"mp3_too_small:{mp3_bytes}B")
-        if expected_bytes > 0 and not size_matches:
-            issues.append(f"size_mismatch:{mp3_bytes}!={expected_bytes}")
-        if a_info.get("writer_error"):
-            issues.append(f"writer_error:{a_info['writer_error']}")
-        if a_info.get("ffmpeg_returncode") not in (None, 0):
-            issues.append(f"ffmpeg_rc:{a_info['ffmpeg_returncode']}")
-        if a_info.get("drain_timeout"):
-            issues.append("drain_timeout")
-        if float(a_info.get("dropped_sec") or 0.0) > 2.0:
-            issues.append(f"dropped_sec:{a_info['dropped_sec']}")
-        if fast_probe.get("verified") is True and fast_probe.get("status") != "ok":
-            issues.append(f"ffprobe:{fast_probe['status']}")
-        if deep_probe and deep_probe.get("decode") == "error":
-            issues.append("ffmpeg_decode_error")
-        if (
-            fast_probe.get("duration_s") is not None
-            and audio_sec > 5.0
-            and abs(float(fast_probe["duration_s"]) - audio_sec) > 5.0
-        ):
-            issues.append(f"truncated_or_drift:{fast_probe['duration_s']}vs{audio_sec}")
+        if is_empty_skipped:
+            issues.append("empty_room_skipped")
+        elif is_time_clip and audio_skipped:
+            issues.append("audio_skipped_time_range")
+        else:
+            if not mp3_exists:
+                issues.append("mp3_missing")
+            elif mp3_bytes < 10_000:
+                issues.append(f"mp3_too_small:{mp3_bytes}B")
+            if expected_bytes > 0 and not size_matches:
+                issues.append(f"size_mismatch:{mp3_bytes}!={expected_bytes}")
+            if a_info.get("writer_error"):
+                issues.append(f"writer_error:{a_info['writer_error']}")
+            if a_info.get("ffmpeg_returncode") not in (None, 0):
+                issues.append(f"ffmpeg_rc:{a_info['ffmpeg_returncode']}")
+            if a_info.get("drain_timeout"):
+                issues.append("drain_timeout")
+            if float(a_info.get("dropped_sec") or 0.0) > 2.0:
+                issues.append(f"dropped_sec:{a_info['dropped_sec']}")
+            if fast_probe.get("verified") is True and fast_probe.get("status") != "ok":
+                issues.append(f"ffprobe:{fast_probe['status']}")
+            if deep_probe and deep_probe.get("decode") == "error":
+                issues.append("ffmpeg_decode_error")
+            if (
+                fast_probe.get("duration_s") is not None
+                and audio_sec > 5.0
+                and abs(float(fast_probe["duration_s"]) - audio_sec) > 5.0
+            ):
+                issues.append(f"truncated_or_drift:{fast_probe['duration_s']}vs{audio_sec}")
 
         timeline = build_timeline(manifest, audio_duration_override=fast_probe.get("duration_s") or audio_sec)
         cov = timeline["coverage"]
@@ -618,7 +649,6 @@ def audit_course(
                 manifest_slide_names.add(Path(str(sl.get("path") or "").replace("\\", "/")).name)
 
         slide_sel = select_representative_slides(manifest, set(note_refs.get("cited_slide_indices") or []))
-        stop_reason = manifest.get("stop_reason")
         visual_mode = manifest.get("visual_mode")
         silence_alert = bool(a_info.get("silence_alert"))
         legacy_skip = (
@@ -653,7 +683,11 @@ def audit_course(
                 shortfall_s = max(shortfall_s, tl_dur - effective_audio_dur)
                 tl_cov_ratio = min(tl_cov_ratio, round(max(0.0, effective_audio_dur / tl_dur), 4))
 
-        if not audio_ok:
+        if is_empty_skipped:
+            status = "review"
+        elif is_time_clip:
+            status = "partial" if (audio_skipped or audio_ok) else "failed"
+        elif not audio_ok:
             status = "failed"
         elif stop_reason == "max_lecture_minutes_reached":
             status = "partial"

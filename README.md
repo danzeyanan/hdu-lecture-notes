@@ -10,9 +10,30 @@
 | `ingest` | 用 FFmpeg 处理一到两路本地 MP4，提取音频并生成课件和板书 | 已有原视频或需要离线复测 |
 | `record` | 在专用浏览器播放，使用虚拟声卡与窗口截图或 CDP 截图 | 允许录制且无法直接处理 MP4 的回放 |
 
+## 已有材料，直接写笔记
+
+优先复用现有笔记和课件。需要把录播交给模型整理时，用 `pack` 在独立目录生成上传包。默认每批 4 节，每节包含 PDF 拼图和可用的录音，较大的文件会分段。先看 `INDEX.md` 确认实际导出的内容。仅浏览主题时用 `--format overview`。
+
+```powershell
+.\.venv\Scripts\python.exe .\hdu_capture.py pack --course-dir '.\sessions\光波导原理与器件' --out-dir '.\exports\waveguide' --format pdf --clean --skip-empty
+$preview = Join-Path $env:TEMP ('hdu_' + [guid]::NewGuid().ToString('N'))
+.\.venv\Scripts\python.exe .\hdu_capture.py pack --course-dir '.\sessions\光波导原理与器件' --out-dir $preview --format overview
+```
+
+单节可将 `--course-dir` 换成 `--session-dir` 并指向该节目录。图上的 P、B 对应课件和板书编号，星号标识批注候选。公式和例题回到原图核对，缺步骤时按时间听附近原声。发现某道例题缺图或模糊时，可用 `fetch --time-range 00:05-04:10 --ppt-interval 1 --no-blackboard --no-audio` 局部补采高清原图（不改写完整节次的 `current.json`）。
+
+### 复用和保护原始材料
+
+- 批量导出默认折叠视频片段、逐步演示和相似回访页。带批注标记的页面、节次 `notes.md` 引用的原图和页码区间、课程笔记里的 `[S01|P03]` 等明确引用会保留。可在 `pack_manifest.json` 中查看 `kept_indices`。核对推导过程可用 `--no-clean` 导出全部可读图页。
+- `sheets --clean` 写到节次的 `sheets_clean/`，保留原来 `sheets/` 的编号与清单。短暂静音只提示复核。有声单页课和有板书的课程不会单凭页数被 `pack --skip-empty` 跳过。
+- 重复使用同一导出目录时，程序校验音频来源、处理参数和输出内容。应用 `--force` 可强制重新导出音频。建议不同课程分别使用独立目录。
+- `link-notes` 生成的链接会访问本机原图和录音。上传包不能替代源文件备份。请保留 `sessions/`。
+
 ## 如何核算稀疏采集的流量
 
-`sparse` 跳过不需要的字节，不会生成一份缩小的连续视频。节省比例取决于音轨大小、关键帧分布、采样间隔和服务器响应。核算时把实际读取的媒体响应体字节数和原始各路 MP4 总大小比较，另列浏览器预加载、重试和额外抽检。落盘的 MP3、PNG、拼图大小另算。
+`sparse` 跳过不需要的字节，不会生成一份缩小的连续视频。节省比例取决于音轨大小、关键帧分布、采样间隔和服务器响应。核算时把实际读取的媒体响应体字节数（见 `manifest["source_media"]["sparse_stats"]["http"]["stages"]`）和原始各路 MP4 总大小比较，另列浏览器预加载、重试和额外抽检。落盘的 MP3、PNG、拼图大小另算。
+
+`fetch` 和 `ingest` 默认一次通过管道编码生成单声道 `audio.mp3`（24 kbps、16 kHz，`-compression_level 5`）。加 `--audio-bitrate 96k` 可用原来的 44.1 kHz 输出。稀疏下载仍按源站 AAC 的实际大小传输。自动选音轨会检查 3×10 秒有声样本、实质覆盖缺口（`>15s` 或 `<98%`）和响度，两路均静音或条件接近时优先取 AAC 数据较少的一路。空教室严格三元 AND 预检默认开启（`--no-empty-room-skip` 可关闭），`--no-full-fallback` 可禁止回退整包下载。
 
 采样可能错过短暂的翻页、动画和红笔批注。输出时间轴按原速建立，复测时要核对音频实际覆盖范围和音画偏差。传输量低或进程成功退出都不能单独证明材料完整。
 
@@ -89,15 +110,15 @@ $root = Join-Path $PWD ('pilot_waveguide_' + [guid]::NewGuid().ToString('N'))
 
 三条路径默认写入 `sessions/<课程>/<节次>/runs/<run_id>/`，`current.json` 记录当前版本。`--out-root` 可更换根目录。复核时同时查看本次运行的清单与音频，旧版本指针可能指向其他运行。
 
-### 5. 离线体检、回听页、读窗与讲义质检
+### 5. 可选的完整性检查和回听
 
-下例沿用第 2 步的实测目录。生成笔记后，把最后一条命令的目标目录换成笔记所在目录。
+以下命令按需选用，沿用第 2 步的实测目录。生成笔记后，把最后一条命令的目标目录换成笔记所在目录。
 ```powershell
 $courseDir = Join-Path $root '光波导原理与器件'
 $sessionDir = Join-Path $courseDir 'S01'
 .\.venv\Scripts\python.exe .\hdu_capture.py audit --course-dir $courseDir --report-dir (Join-Path $root 'audit') --deep-audio
 .\.venv\Scripts\python.exe .\hdu_capture.py timeline --session-dir $sessionDir --out-dir (Join-Path $root 'timeline')
-.\.venv\Scripts\python.exe .\hdu_capture.py read-plan --session-dir $sessionDir --out-dir (Join-Path $root 'plan') --deep-audio
+.\.venv\Scripts\python.exe .\hdu_capture.py read-plan --session-dir $sessionDir --out-dir (Join-Path $root 'plan')
 .\.venv\Scripts\python.exe .\hdu_capture.py check-notes --target-dir (Join-Path $root 'notes') --source-root $root
 ```
 
@@ -105,7 +126,7 @@ $sessionDir = Join-Path $courseDir 'S01'
 
 仓库唯一维护源：[skill/hdu-lecture-notes/SKILL.md](skill/hdu-lecture-notes/SKILL.md)（配合 [hdu_player_guide.md](skill/hdu-lecture-notes/references/hdu_player_guide.md) 与 [notes_generation_prompt.md](skill/hdu-lecture-notes/references/notes_generation_prompt.md)）。
 
-默认整理为每门课 2–3 页速查卡，包含范围、公式、典型解法和扣分点。根据 `read_plan.json` 分段核对原声与图片，保留考试范围的限定条件。按需使用 `timeline` 生成回听页，用 `check-notes` 检查引用与证据。
+默认按题型整理期末讲义和考前速查卡。需要完整听课记录或核查考试范围时，再分段回听。
 
 ## 运行自动化测试
 

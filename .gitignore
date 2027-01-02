@@ -14,6 +14,10 @@ browser_profile_*/
 sessions/
 recordings/
 pilot_*/
+notes/
+gemini_upload/
+audit/
+exports/
 
 # Local benchmarks, scratch artifacts & personal scripts
 bench_*/
@@ -36,3 +40,5 @@ Thumbs.db
 /tests/test_media_http.py
 /tests/test_v30_mp4_ingest.py
 /tests/test_waveguide_contract.py
+/tests/test_notes_personal.py
+/tests/test_v33_suite.py

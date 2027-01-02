@@ -508,6 +508,7 @@ def generate_review_html(
     audio_rel_path: str = "audio.mp3",
     evidence_items: list[dict[str, Any]] | None = None,
     slides: list[dict[str, Any]] | None = None,
+    blackboard: list[dict[str, Any]] | None = None,
     preroll_sec: float = 3.0,
 ) -> Path:
     """Generate a minimalist self-contained offline HTML5 review player (no autoplay, no CDN)."""
@@ -585,6 +586,33 @@ def generate_review_html(
             f'<td>{" ".join(btns)}</td><td>{link_html}</td></tr>'
         )
 
+    bb_rows_html: list[str] = []
+    for bb in blackboard or []:
+        idx = int(bb.get("index", 0))
+        t0 = float(bb.get("t_start", 0.0))
+        t1 = float(bb.get("t_end", t0))
+        cands = lecture_to_audio(timeline, t0)
+        btns = []
+        for ci, c in enumerate(cands, 1):
+            label_extra = f" · 候选{ci}" if len(cands) > 1 else ""
+            a_val = float(c["audio_s"])
+            btns.append(
+                f'<button class="play-btn" type="button" data-audio="{a_val:.2f}">'
+                f'MP3 {format_mmss_precise(a_val)} ({html.escape(c["segment_id"])}{label_extra})</button>'
+            )
+        if not btns:
+            btns.append('<span class="meta">未录到该课堂时刻</span>')
+        img_rel = str(bb.get("rel_path") or "")
+        link_html = (
+            f'<a href="{html.escape(img_rel, quote=True)}" target="_blank">打开板书</a>'
+            if img_rel
+            else ""
+        )
+        bb_rows_html.append(
+            f'<tr><td>BB#{idx:02d}</td><td>{format_mmss(t0)}–{format_mmss(t1)}</td>'
+            f'<td>{" ".join(btns)}</td><td>{link_html}</td></tr>'
+        )
+
     seg_rows_html: list[str] = []
     for seg in timeline.get("segments") or []:
         a0 = float(seg["audio_start"])
@@ -628,6 +656,12 @@ def generate_review_html(
         '<h2>课件时间映射</h2><table><thead><tr><th>页码</th><th>课堂时间</th><th>回听入口（提前 3s）</th><th>原图</th></tr></thead>'
         f'<tbody>{"".join(slide_rows_html)}</tbody></table>'
         if slide_rows_html
+        else ""
+    )
+    bb_section = (
+        '<h2>板书时间映射</h2><table><thead><tr><th>板书</th><th>课堂时间</th><th>回听入口（提前 3s）</th><th>原图</th></tr></thead>'
+        f'<tbody>{"".join(bb_rows_html)}</tbody></table>'
+        if bb_rows_html
         else ""
     )
 
@@ -677,6 +711,7 @@ def generate_review_html(
 </div>
 {ev_section}
 {sl_section}
+{bb_section}
 <h2>分段索引（按录制顺序）</h2>
 <table><thead><tr><th>段号</th><th>类型</th><th>MP3 区间</th><th>课堂区间</th><th>倍速</th><th>操作</th></tr></thead>
 <tbody>{"".join(seg_rows_html)}</tbody></table>
@@ -746,6 +781,38 @@ def generate_review_html(
       box.appendChild(b);
     }});
   }});
+  function applyHash() {{
+    const raw = (window.location.hash || '').replace(/^#/, '');
+    if (!raw) return;
+    const mT = raw.match(/(?:^|&)t=([0-9]+(?:\.[0-9]+)?)/);
+    if (mT) {{
+      const targetAudio = Number(mT[1]);
+      if (!Number.isNaN(targetAudio)) {{
+        const dest = Math.max(0, targetAudio - PREROLL);
+        const setPos = () => {{ audio.currentTime = dest; }};
+        if (audio.readyState >= 1) setPos();
+        else {{ audio.addEventListener('loadedmetadata', setPos, {{ once: true }}); audio.load(); }}
+        posEl.textContent = '链接定位至 MP3 ' + fmt(dest) + '（目标 ' + fmt(targetAudio) + '，点击播放按钮听原声）';
+        const box = document.getElementById('lookup-out');
+        box.textContent = '';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'play-btn';
+        b.setAttribute('data-audio', targetAudio.toFixed(2));
+        b.textContent = '▶ 播放此处 (' + fmt(dest) + ')';
+        box.appendChild(b);
+      }}
+      return;
+    }}
+    const mLec = raw.match(/(?:^|&)lec=([^&]+)/);
+    if (mLec) {{
+      const lecVal = decodeURIComponent(mLec[1]);
+      document.getElementById('lec-in').value = lecVal;
+      document.getElementById('lec-btn').click();
+    }}
+  }}
+  window.addEventListener('DOMContentLoaded', applyHash);
+  window.addEventListener('hashchange', applyHash);
 }})();
 </script>
 </body>

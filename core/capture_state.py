@@ -444,6 +444,40 @@ def evaluate_capture_status(
     elif audio.get("silence_alert"):
         flags.append("silence_alert_legacy")
 
+    if stop_reason == "empty_room_skipped":
+        flags_out = ["empty_room_skipped"]
+        for f in flags:
+            if f != "audio_file_missing" and not f.startswith("audio_too_small:") and f not in flags_out:
+                flags_out.append(f)
+        return {
+            "capture_status": "review",
+            "audio_ok": False,
+            "review_flags": flags_out,
+            "exit_code": 0,
+        }
+
+    if stop_reason == "time_range_clip":
+        if bool(audio.get("skipped")):
+            flags_out = [f for f in flags if f != "audio_file_missing" and not f.startswith("audio_too_small:")]
+            for tag in ("time_range_clip", "audio_skipped"):
+                if tag not in flags_out:
+                    flags_out.append(tag)
+            return {
+                "capture_status": "partial",
+                "audio_ok": False,
+                "review_flags": flags_out,
+                "exit_code": 0,
+            }
+        if audio_ok:
+            if "time_range_clip" not in flags:
+                flags.append("time_range_clip")
+            return {
+                "capture_status": "partial",
+                "audio_ok": True,
+                "review_flags": flags,
+                "exit_code": 0,
+            }
+
     if stop_reason in HARD_FAIL_STOP_REASONS or not audio_ok:
         return {
             "capture_status": "failed",
@@ -497,6 +531,10 @@ def evaluate_capture_status(
 
         mp3_dur = float(media_timing.get("mp3_duration_s") or audio_sec or 0.0)
         target_dur = float(media_timing.get("target_duration_s") or tl_dur or 0.0)
+        # Legacy loopback audio is measured in recording seconds. The timeline
+        # above still checks coverage, pauses and seeks in lecture seconds.
+        if not media_timing:
+            mp3_dur *= float(manifest.get("effective_speed") or 1.0)
         if target_dur > 0.0 and mp3_dur > 0.0 and (target_dur - mp3_dur) > 1.0:
             shortfall_s = max(shortfall_s, target_dur - mp3_dur)
             audio_cov = min(audio_cov, round(max(0.0, mp3_dur / target_dur), 4))
@@ -601,10 +639,11 @@ class VersionedRunStore:
         if not force and capture_status in ("complete", "review", "partial"):
             try:
                 t_data = json.loads(target_manifest.read_text(encoding="utf-8-sig"))
-                a_rel = str((t_data.get("audio") or {}).get("out_mp3_path") or "audio.mp3")
-                a_path, _ = resolve_session_relpath(target_manifest.parent, a_rel)
-                if a_path is None or not a_path.is_file():
-                    return False
+                if str(t_data.get("stop_reason") or "") != "empty_room_skipped":
+                    a_rel = str((t_data.get("audio") or {}).get("out_mp3_path") or "audio.mp3")
+                    a_path, _ = resolve_session_relpath(target_manifest.parent, a_rel)
+                    if a_path is None or not a_path.is_file():
+                        return False
                 for sl in t_data.get("slides") or []:
                     sp, _ = resolve_session_relpath(target_manifest.parent, str(sl.get("path") or ""))
                     if sp is None or not sp.is_file():

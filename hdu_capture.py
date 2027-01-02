@@ -3,10 +3,12 @@
 Subcommands:
   launch      Open isolated 1920x1080 Chrome/Edge with occlusion-disable flags & CDP port.
   handoff     Close headed Chrome gracefully & relaunch its play-center URL in headless mode.
-  fetch       Read lecture MP4 byte ranges or fetch full streams from the logged-in player.
+  fetch       Read lecture MP4 byte ranges, rescue time ranges, or fetch full streams.
   ingest      Process authorized local PPT/teacher MP4 files natively (no browser needed).
   record      Fallback silent virtual-sink audio (MP3) + background PPT/BB capture.
-  sheets      Rebuild 3x2 contact sheets from an existing session folder.
+  sheets      Rebuild 3x2 contact sheets from an existing session folder (--clean optional).
+  pack        Export clean PDF/JPG/PNG/overview sheets & <=9.8MB audio for Gemini/NotebookLM.
+  link-notes  Link compact note citations to local HD slides, boards & review.html#t=.
   status      Inspect virtual audio sinks, running CDP browser telemetry, and recent sessions.
   audit       Offline read-only course health audit (pure stdlib + optional ffprobe/ffmpeg).
   timeline    Build segmented dual-time timeline & offline review.html player (pure stdlib).
@@ -27,10 +29,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 from core.audit import audit_course, resolve_session_relpath
 from core.capture_state import (
     PlaybackProgressTracker,
@@ -42,11 +40,43 @@ from core.capture_state import (
 )
 from core.notes_check import build_read_plan, check_notes
 from core.timeline import build_timeline, format_mmss, generate_review_html, load_session_manifest
+from core.video_ingest import DEFAULT_AUDIO_BITRATE
 
+PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CDP_PORT = 9229
 DEFAULT_PROFILE_DIR = PROJECT_ROOT / "browser_profile"
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "3.2.0"
+__version__ = "3.3.0"
+
+
+def _parse_clock_seconds(token: str) -> float:
+    """Parse SS, MM:SS, or HH:MM:SS timestamp into non-negative seconds."""
+    raw = str(token or "").strip()
+    parts = raw.split(":")
+    if len(parts) == 1:
+        val = float(parts[0])
+    elif len(parts) == 2:
+        val = int(parts[0]) * 60.0 + float(parts[1])
+    elif len(parts) == 3:
+        val = int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+    else:
+        raise ValueError(f"Invalid timestamp: {token!r}")
+    if val < 0.0:
+        raise ValueError(f"Negative timestamp not allowed: {token!r}")
+    return val
+
+
+def parse_time_range(spec: str) -> tuple[float, float]:
+    """Parse 'MM:SS-MM:SS' (or 'HH:MM:SS-HH:MM:SS') into `(start_s, end_s)`."""
+    raw = str(spec or "").strip()
+    if "-" not in raw:
+        raise ValueError(f"Expected START-END format for --time-range, got {spec!r}")
+    left, right = raw.split("-", 1)
+    t_s = _parse_clock_seconds(left)
+    t_e = _parse_clock_seconds(right)
+    if t_e <= t_s:
+        raise ValueError(f"--time-range end ({t_e:.1f}s) must exceed start ({t_s:.1f}s)")
+    return (t_s, t_e)
 
 
 def _sanitize_url_for_log(raw_url: str) -> str:
@@ -116,17 +146,19 @@ def _relpath_str(path: Path | str, base_dir: Path) -> str:
         return Path(path).as_posix()
 
 
-def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any]) -> dict[str, list[str]]:
-    from vision.contact_sheet import build_contact_sheets
+def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool = False) -> dict[str, list[str]]:
+    from vision.contact_sheet import build_contact_sheets, filter_slides_for_sheets
 
-    sheets_dir = session_dir / "sheets"
+    sheets_dir = session_dir / ("sheets_clean" if clean else "sheets")
     slides = manifest.get("slides", [])
+    if clean and slides:
+        slides, _ = filter_slides_for_sheets(slides, session_dir)
     ppt_items = []
     for s in slides:
         resolved, _ = resolve_session_relpath(session_dir, str(s.get("path") or ""))
         if resolved is None:
             continue
-        tag = "红笔" if s.get("has_annotations") else "PPT"
+        tag = s.get("_sheet_tag") or ("红笔" if s.get("has_annotations") else "PPT")
         lbl = f"#{s['index']:02d} | {format_mmss(s['t_start'])}-{format_mmss(s['t_end'])} | {tag}"
         ppt_items.append({"path": str(resolved), "label": lbl})
     ppt_sheets = build_contact_sheets(
@@ -1369,6 +1401,7 @@ def _fetch_single_session(
     """Download authorized MP4 stream(s) from the active player tab, ingest, and clean up temp MP4s."""
     import shutil
     from concurrent.futures import ThreadPoolExecutor
+
     from core.video_ingest import download_media_file, ingest_lecture_videos
 
     use_versioned = not bool(getattr(args, "legacy_flat", False))
@@ -1488,7 +1521,6 @@ def _fetch_single_session(
         if c_val:
             uh["Cookie"] = c_val
         headers_by_url[u_item] = uh
-    headers = headers_by_url[urls[0]] if len(urls) == 1 else headers_by_url
 
     tmp_dir = session_dir / f".tmp_fetch_{run_id}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1500,8 +1532,15 @@ def _fetch_single_session(
 
     try:
         # Mode 1: zero-redundancy HTTP multipart/byteranges MP4 unpacking (default)
+        fallback_reason: str | None = None
         if stream_mode == "sparse" and not keep_videos:
             from core.mp4_sparse import SparseUnsupportedError, ingest_sparse_streams
+
+            raw_tr = str(getattr(args, "time_range", "") or "").strip()
+            parsed_tr = parse_time_range(raw_tr) if raw_tr else None
+            skip_empty = not bool(getattr(args, "no_empty_room_skip", False))
+            no_audio_flag = bool(getattr(args, "no_audio", False))
+            no_fallback = bool(getattr(args, "no_full_fallback", False))
 
             try:
                 return ingest_sparse_streams(
@@ -1520,8 +1559,29 @@ def _fetch_single_session(
                     workers=dl_workers,
                     run_id=run_id,
                     legacy_flat=not use_versioned,
+                    skip_empty_room=skip_empty,
+                    time_range=parsed_tr,
+                    no_audio=no_audio_flag,
                 )
             except SparseUnsupportedError as exc:
+                if no_fallback or parsed_tr is not None:
+                    reason = "sparse_unsupported_no_fallback" if no_fallback else "sparse_unsupported_time_range"
+                    err_payload = {
+                        "run_id": run_id,
+                        "session": session_name,
+                        "attempt_status": "failed",
+                        "capture_status": "failed",
+                        "stop_reason": reason,
+                        "audio_ok": False,
+                        "exit_code": 1,
+                        "error": str(exc)[:300],
+                    }
+                    attempt_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+                    attempt_dir.mkdir(parents=True, exist_ok=True)
+                    VersionedRunStore.atomic_write_json(attempt_dir / "attempt.json", err_payload)
+                    print(f"[ERROR] [{session_name}] Sparse unavailable ({exc}); fallback disabled.", flush=True)
+                    return err_payload
+                fallback_reason = f"sparse_unsupported:{str(exc)[:180]}"
                 print(
                     f"[WARN] [{session_name}] Sparse multi-range unavailable ({exc}); "
                     "falling back to smart download.",
@@ -1611,9 +1671,10 @@ def _fetch_single_session(
             (str(v["src"]), tmp_dir / f"stream_{i}.mp4", f"stream_{i} ({v.get('videoWidth', 0)}x{v.get('videoHeight', 0)})")
             for i, v in enumerate(selected_for_full)
         ]
+        fallback_bytes = 0
         if len(targets) == 1:
             u0, p0, lbl0 = targets[0]
-            download_media_file(
+            dl_res = download_media_file(
                 u0,
                 p0,
                 headers=headers_by_url[u0],
@@ -1621,6 +1682,7 @@ def _fetch_single_session(
                 label=lbl0,
                 connections=dl_workers,
             )
+            fallback_bytes += int((dl_res or {}).get("file_bytes") or (p0.stat().st_size if p0.is_file() else 0))
             downloaded_paths = [p0]
         else:
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -1636,8 +1698,9 @@ def _fetch_single_session(
                     )
                     for u, p, lbl in targets
                 ]
-                for fut in futs:
-                    fut.result()
+                for (_, p_dst, _), fut in zip(targets, futs):
+                    dl_res = fut.result()
+                    fallback_bytes += int((dl_res or {}).get("file_bytes") or (p_dst.stat().st_size if p_dst.is_file() else 0))
             downloaded_paths = [p for _, p, _ in targets]
 
         effective_no_bb = bool(args.no_blackboard) or (stream_mode == "ppt-only")
@@ -1658,6 +1721,14 @@ def _fetch_single_session(
             legacy_flat=not use_versioned,
             videos_kept=keep_videos,
         )
+
+        if fallback_reason is not None:
+            manifest["had_fallback"] = True
+            manifest["fallback_reason"] = fallback_reason
+            manifest["fallback_bytes"] = int(fallback_bytes)
+            artifact_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
+            if (artifact_dir / "manifest.json").is_file():
+                VersionedRunStore.atomic_write_json(artifact_dir / "manifest.json", manifest)
 
         # In smart mode, supplement blackboard keyframes sparsely from the skipped teacher stream
         if skipped_teacher_url and not effective_no_bb and int(manifest.get("exit_code", 0)) == 0:
@@ -1725,7 +1796,7 @@ def _fetch_single_session(
         print(f"[ERROR] [{session_name}] Fetch/ingest failed: {exc}", flush=True)
         return err_payload
     finally:
-        # Per-session cleanup: always delete temporary MP4 files immediately after finishing ("搞一个删一个")
+        # Release temporary downloads after each session.
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
             print(f"[INFO] [{session_name}] Cleaned temp download directory.", flush=True)
@@ -1743,6 +1814,30 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     if not args.session and not args.sessions:
         print("[ERROR] Must specify either --session or --sessions.", file=sys.stderr)
         return 2
+
+    raw_time_range = str(getattr(args, "time_range", "") or "").strip()
+    no_audio_flag = bool(getattr(args, "no_audio", False))
+    if no_audio_flag and not raw_time_range:
+        print("[ERROR] --no-audio requires --time-range.", file=sys.stderr)
+        return 2
+    if raw_time_range:
+        if args.sessions:
+            print("[ERROR] --time-range cannot be combined with --sessions.", file=sys.stderr)
+            return 2
+        if float(getattr(args, "max_lecture_minutes", 0.0) or 0.0) > 0.0:
+            print("[ERROR] --time-range cannot be combined with --max-lecture-minutes.", file=sys.stderr)
+            return 2
+        if bool(getattr(args, "keep_videos", False)):
+            print("[ERROR] --time-range cannot be combined with --keep-videos.", file=sys.stderr)
+            return 2
+        if str(getattr(args, "stream_mode", "sparse") or "sparse").lower() != "sparse":
+            print("[ERROR] --time-range requires --stream-mode sparse.", file=sys.stderr)
+            return 2
+        try:
+            parse_time_range(raw_time_range)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
 
     session_nums = parse_session_list(args.sessions) if args.sessions else None
     batch_run_id = str(getattr(args, "run_id", "") or VersionedRunStore.make_run_id())
@@ -1930,9 +2025,11 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 def cmd_sheets(args: argparse.Namespace) -> int:
     session_dir = Path(args.session_dir)
     manifest, m_path, _ = load_session_manifest(session_dir)
-    sheets = _rebuild_sheets(m_path.parent, manifest)
-    manifest["sheets"] = sheets
-    VersionedRunStore.atomic_write_json(m_path, manifest)
+    clean = bool(getattr(args, "clean", False))
+    sheets = _rebuild_sheets(m_path.parent, manifest, clean=clean)
+    if not clean:
+        manifest["sheets"] = sheets
+        VersionedRunStore.atomic_write_json(m_path, manifest)
     print(json.dumps(sheets, ensure_ascii=False, indent=2))
     return 0
 
@@ -1958,18 +2055,24 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_timeline(args: argparse.Namespace) -> int:
+def _build_session_review_html(
+    session_dir: Path,
+    out_dir: Path,
+    *,
+    audio_rel: str = "",
+    html_name: str = "review.html",
+    timeline_name: str = "timeline.json",
+) -> dict[str, Any]:
     import os
 
-    s_dir = Path(args.session_dir).resolve()
+    s_dir = Path(session_dir).resolve()
     manifest, m_path, _ = load_session_manifest(s_dir)
-    out_dir = Path(args.out_dir).resolve() if args.out_dir else m_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     tl = build_timeline(manifest)
-    (out_dir / "timeline.json").write_text(json.dumps(tl, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out_dir / timeline_name).write_text(json.dumps(tl, ensure_ascii=False, indent=2), encoding="utf-8")
 
     mp3_path = m_path.parent / "audio.mp3"
-    audio_rel = args.audio_rel or os.path.relpath(mp3_path, out_dir).replace("\\", "/")
+    eff_audio_rel = audio_rel or os.path.relpath(mp3_path, out_dir).replace("\\", "/")
 
     slides_for_html = []
     for sl in manifest.get("slides") or []:
@@ -1984,6 +2087,22 @@ def cmd_timeline(args: argparse.Namespace) -> int:
             }
         )
 
+    bb_for_html = []
+    for bb in manifest.get("blackboard") or []:
+        bb_rel = str(bb.get("enhanced_path") or bb.get("path") or bb.get("raw_path") or "")
+        bp, _ = resolve_session_relpath(m_path.parent, bb_rel)
+        rel_p = os.path.relpath(bp, out_dir).replace("\\", "/") if bp is not None else ""
+        bb_t0 = float(bb.get("t_start") if bb.get("t_start") is not None else (bb.get("lecture_ts") or 0.0))
+        bb_t1 = float(bb.get("t_end") if bb.get("t_end") is not None else bb_t0)
+        bb_for_html.append(
+            {
+                "index": bb.get("index", 0),
+                "t_start": bb_t0,
+                "t_end": bb_t1,
+                "rel_path": rel_p,
+            }
+        )
+
     evidence_items: list[dict[str, Any]] = []
     ev_path = out_dir / "evidence.jsonl"
     if ev_path.is_file():
@@ -1994,24 +2113,98 @@ def cmd_timeline(args: argparse.Namespace) -> int:
     html_path = generate_review_html(
         session_meta={"course": manifest.get("course", ""), "session": manifest.get("session", s_dir.name)},
         timeline=tl,
-        out_path=out_dir / "review.html",
-        audio_rel_path=audio_rel,
+        out_path=out_dir / html_name,
+        audio_rel_path=eff_audio_rel,
         evidence_items=evidence_items,
         slides=slides_for_html,
+        blackboard=bb_for_html,
     )
-    print(
-        json.dumps(
-            {
-                "timeline": str(out_dir / "timeline.json"),
-                "review_html": str(html_path),
-                "segments": len(tl["segments"]),
-                "coverage": tl["coverage"],
-                "rollbacks": len(tl["rollbacks"]),
-            },
-            ensure_ascii=False,
-            indent=2,
+    return {
+        "session": s_dir.name,
+        "timeline": str(out_dir / timeline_name),
+        "review_html": str(html_path),
+        "segments": len(tl["segments"]),
+        "coverage": tl["coverage"],
+        "rollbacks": len(tl["rollbacks"]),
+    }
+
+
+def cmd_timeline(args: argparse.Namespace) -> int:
+    if args.course_dir:
+        from core.audit import _discover_session_names
+
+        if not args.out_dir:
+            print("[ERROR] --out-dir is required when using --course-dir.", file=sys.stderr)
+            return 2
+        course_dir = Path(args.course_dir).resolve()
+        out_dir = Path(args.out_dir).resolve()
+        results: list[dict[str, Any]] = []
+        skipped: list[dict[str, str]] = []
+        for s_name in _discover_session_names(course_dir):
+            s_dir = course_dir / s_name
+            try:
+                results.append(
+                    _build_session_review_html(
+                        s_dir,
+                        out_dir,
+                        audio_rel=args.audio_rel,
+                        html_name=f"{s_name}_review.html",
+                        timeline_name=f"{s_name}_timeline.json",
+                    )
+                )
+            except Exception as exc:
+                skipped.append({"session": s_name, "error": str(exc)})
+        print(
+            json.dumps(
+                {"course": course_dir.name, "out_dir": str(out_dir), "generated": len(results), "skipped": skipped, "sessions": results},
+                ensure_ascii=False,
+                indent=2,
+            )
         )
+        return 0
+
+    s_dir = Path(args.session_dir).resolve()
+    _, m_path, _ = load_session_manifest(s_dir)
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else m_path.parent
+    res = _build_session_review_html(s_dir, out_dir, audio_rel=args.audio_rel)
+    res.pop("session", None)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_pack(args: argparse.Namespace) -> int:
+    from core.pack import pack_course_for_multimodal
+
+    sess_nums = parse_session_list(args.sessions) if args.sessions else None
+    fmt = str(args.format)
+    clean = bool(args.clean) if args.clean is not None else (fmt in ("pdf", "jpg"))
+    summary = pack_course_for_multimodal(
+        course_dir=Path(args.course_dir) if args.course_dir else None,
+        session_dir=Path(args.session_dir) if args.session_dir else None,
+        out_dir=Path(args.out_dir),
+        session_nums=sess_nums,
+        batch_size=int(args.batch_size),
+        audio_bitrate=str(args.audio_bitrate),
+        sheet_format=fmt,
+        clean_sheets=clean,
+        skip_empty=bool(args.skip_empty),
+        compact_sheets=bool(args.compact_sheets),
+        force=bool(args.force),
     )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_link_notes(args: argparse.Namespace) -> int:
+    from core.notes_linker import link_notes
+
+    res = link_notes(
+        notes_path=Path(args.notes_path),
+        course_dir=Path(args.course_dir),
+        review_dir=Path(args.review_dir) if args.review_dir else None,
+        in_place=bool(args.in_place),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2049,6 +2242,7 @@ def cmd_check_notes(args: argparse.Namespace) -> int:
     res = check_notes(
         target_dir=Path(args.target_dir),
         source_root=Path(args.source_root) if args.source_root else None,
+        profile=str(args.profile),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res["ok"] else 1
@@ -2141,7 +2335,7 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--fps", type=float, default=0.5, help="PPT sampling FPS for Dual-Gate dedup")
     pi.add_argument("--bb-fps", type=float, default=0.25, help="Teacher/blackboard sampling FPS")
     pi.add_argument("--audio-source", choices=["auto", "teacher", "ppt"], default="auto")
-    pi.add_argument("--audio-bitrate", default="96k", help="Output mono MP3 bitrate")
+    pi.add_argument("--audio-bitrate", default=DEFAULT_AUDIO_BITRATE, help="Mono MP3 output bitrate (default: %(default)s)")
     pi.add_argument("--trim-ppt-margins", action="store_true", help="Trim top toolbar & bottom clock margins from PPT stream")
     pi.add_argument("--no-blackboard", action="store_true")
     pi.add_argument("--max-lecture-minutes", type=float, default=0.0, help="Process only first N minutes (0 = full video)")
@@ -2171,7 +2365,7 @@ def build_parser() -> argparse.ArgumentParser:
     pf.add_argument("--fps", type=float, default=0.5)
     pf.add_argument("--bb-fps", type=float, default=0.25)
     pf.add_argument("--audio-source", choices=["auto", "teacher", "ppt"], default="auto")
-    pf.add_argument("--audio-bitrate", default="96k")
+    pf.add_argument("--audio-bitrate", default=DEFAULT_AUDIO_BITRATE, help="Mono MP3 output bitrate (default: %(default)s)")
     pf.add_argument("--trim-ppt-margins", action="store_true")
     pf.add_argument("--no-blackboard", action="store_true")
     pf.add_argument("--max-lecture-minutes", type=float, default=0.0)
@@ -2190,6 +2384,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pf.add_argument("--ppt-interval", type=float, default=6.0, help="Sparse mode PPT keyframe interval in seconds (default 6.0)")
     pf.add_argument("--max-bb-frames", type=int, default=75, help="Sparse/smart mode max remote blackboard keyframes (default 75)")
+    pf.add_argument("--time-range", default="", help="Sparse rescue clip range MM:SS-MM:SS (never updates current.json)")
+    pf.add_argument("--no-audio", action="store_true", help="Skip audio extraction (requires --time-range)")
+    pf.add_argument("--no-empty-room-skip", action="store_true", help="Disable strict 3-way AND empty-room preflight skip")
+    pf.add_argument("--no-full-fallback", action="store_true", help="Fail closed instead of falling back to full MP4 download")
     pf.add_argument("--keep-videos", action="store_true", help="Fetch complete MP4 streams and retain them after successful ingestion")
     pf.add_argument("--legacy-flat", action="store_true", help="Write directly into session root instead of runs/<run_id>/")
     pf.add_argument("--run-id", default="")
@@ -2249,6 +2447,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ps = sub.add_parser("sheets", help="Rebuild contact sheets for a session folder.")
     ps.add_argument("--session-dir", required=True)
+    ps.add_argument("--clean", action="store_true", help="Write filtered sheets to sheets_clean/ without replacing originals")
     ps.set_defaults(func=cmd_sheets)
 
     pa = sub.add_parser("audit", help="Read-only offline health audit of a course directory.")
@@ -2258,7 +2457,9 @@ def build_parser() -> argparse.ArgumentParser:
     pa.set_defaults(func=cmd_audit)
 
     ptl = sub.add_parser("timeline", help="Build segmented timeline.json & offline review.html.")
-    ptl.add_argument("--session-dir", required=True)
+    tl_src = ptl.add_mutually_exclusive_group(required=True)
+    tl_src.add_argument("--session-dir")
+    tl_src.add_argument("--course-dir")
     ptl.add_argument("--out-dir", default="", help="Write timeline/review.html to this separate directory")
     ptl.add_argument("--audio-rel", default="", help="Optional override relative path to audio.mp3")
     ptl.set_defaults(func=cmd_timeline)
@@ -2274,7 +2475,30 @@ def build_parser() -> argparse.ArgumentParser:
     pcn = sub.add_parser("check-notes", help="Validate notes, evidence.jsonl, read plans, links & claims.")
     pcn.add_argument("--target-dir", required=True)
     pcn.add_argument("--source-root", default="")
+    pcn.add_argument("--profile", choices=["strict", "personal"], default="strict")
     pcn.set_defaults(func=cmd_check_notes)
+
+    ppk = sub.add_parser("pack", help="Pack clean <=9.8MB audio + PDF/JPG/PNG/overview sheets for Gemini/NotebookLM.")
+    pk_src = ppk.add_mutually_exclusive_group(required=True)
+    pk_src.add_argument("--course-dir")
+    pk_src.add_argument("--session-dir")
+    ppk.add_argument("--out-dir", required=True)
+    ppk.add_argument("--format", choices=["pdf", "jpg", "png", "overview"], default="pdf", help="Output sheet format (default: pdf)")
+    ppk.add_argument("--clean", action=argparse.BooleanOptionalAction, default=None, help="Purify slides for sheets (default on for pdf/jpg)")
+    ppk.add_argument("--skip-empty", action="store_true", help="Skip empty-room / silent blank sessions")
+    ppk.add_argument("--sessions", default="", help="Optional session range (e.g. '1-4' or '1,3,5')")
+    ppk.add_argument("--batch-size", type=int, default=4, help="Sessions per batch folder (0 = flat output dir)")
+    ppk.add_argument("--audio-bitrate", default="24k")
+    ppk.add_argument("--compact-sheets", action="store_true", help="Rebuild representative-only contact sheets")
+    ppk.add_argument("--force", action="store_true", help="Re-encode or copy audio even when the cached export is verified")
+    ppk.set_defaults(func=cmd_pack)
+
+    pln = sub.add_parser("link-notes", help="Link compact note citations to local HD slides, boards & review.html#t=.")
+    pln.add_argument("--notes-path", required=True, help="Markdown file or notes directory")
+    pln.add_argument("--course-dir", required=True)
+    pln.add_argument("--review-dir", default="", help="Optional directory for generated review.html files")
+    pln.add_argument("--in-place", action="store_true", help="Edit Markdown files in place instead of writing *_linked.md")
+    pln.set_defaults(func=cmd_link_notes)
 
     pt = sub.add_parser("status", help="Show virtual sinks, CDP status, and recent sessions.")
     pt.add_argument("--port", type=int, default=DEFAULT_CDP_PORT)

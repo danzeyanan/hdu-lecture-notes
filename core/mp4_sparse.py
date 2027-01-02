@@ -1,8 +1,8 @@
-"""Sparse HTTP multipart/byteranges MP4 unpacker (v3.2).
+"""Sparse HTTP multipart/byteranges MP4 unpacker.
 
 Reads MP4 indexes and probes, then extracts:
   - The MP4 `moov` index table (~1-3 MiB) with `elst`, `ctts`, and `stts` display timing
-  - The full AAC audio track streamed directly to disk (bounded RAM)
+  - AAC samples streamed to FFmpeg with bounded in-flight requests
   - Sampled native-resolution H.264 IDR keyframes + low-budget adaptive refinement
 
 Hardening:
@@ -15,8 +15,8 @@ Hardening:
 from __future__ import annotations
 
 import bisect
+import collections
 import http.client
-import os
 import re
 import statistics
 import struct
@@ -32,9 +32,11 @@ from typing import Any, Iterator
 
 from core.audit import probe_audio_fast
 from core.capture_state import VersionedRunStore, evaluate_capture_status
-from core.media_http import _SafeRedirectHandler, _origin_tuple, _strip_sensitive_cross_origin
+from core.media_http import _origin_tuple, _SafeRedirectHandler, _strip_sensitive_cross_origin
 from core.video_ingest import (
+    DEFAULT_AUDIO_BITRATE,
     _build_exact_sync_points,
+    _mp3_sample_rate,
     _parse_content_range_total,
     _parse_db_value,
     _parse_silence_spans,
@@ -52,6 +54,64 @@ class SparseUnsupportedError(RuntimeError):
     """Raised when a remote MP4 or server cannot use sparse multipart/byteranges unpacking."""
 
 
+HTTP_STAGE_KEYS = (
+    "moov",
+    "role_probe",
+    "audio_probe",
+    "audio",
+    "ppt_coarse",
+    "ppt_refine",
+    "blackboard_probe",
+    "blackboard",
+    "retry",
+    "failed",
+)
+
+
+def _label_to_stage(label: str) -> str:
+    low = str(label or "").strip().lower()
+    if low == "ppt":
+        return "ppt_coarse"
+    if low in HTTP_STAGE_KEYS:
+        return low
+    if "refine" in low:
+        return "ppt_refine"
+    if "role" in low:
+        return "role_probe"
+    if "audio_probe" in low:
+        return "audio_probe"
+    if "audio" in low:
+        return "audio"
+    if "blackboard_probe" in low or "bb_probe" in low:
+        return "blackboard_probe"
+    if "blackboard" in low or "bb" in low:
+        return "blackboard"
+    if "moov" in low:
+        return "moov"
+    return "other"
+
+
+def _compute_stco_gap_buckets(chunks: list[dict[str, Any]]) -> dict[str, int]:
+    """Histogram consecutive byte gaps between AAC chunks (stco interleaving telemetry)."""
+    le_100 = 0
+    b_101_512 = 0
+    gt_512 = 0
+    for i in range(len(chunks) - 1):
+        gap = int(chunks[i + 1]["start"]) - int(chunks[i]["end"]) - 1
+        if gap <= 100:
+            le_100 += 1
+        elif gap <= 512:
+            b_101_512 += 1
+        else:
+            gt_512 += 1
+    return {
+        "le_100": le_100,
+        "b_101_512": b_101_512,
+        "gt_512": gt_512,
+        "total_gaps": le_100 + b_101_512 + gt_512,
+    }
+
+
 class _HttpStats:
     """Thread-safe accumulator for HTTP response body accounting (excludes headers)."""
 
@@ -61,20 +121,38 @@ class _HttpStats:
         self.ok_bytes = 0
         self.retry_bytes = 0
         self.failed_bytes = 0
+        self.stages: dict[str, int] = {k: 0 for k in HTTP_STAGE_KEYS}
 
-    def record(self, *, ok_bytes: int = 0, retry_bytes: int = 0, failed_bytes: int = 0) -> None:
+    def record(
+        self,
+        *,
+        ok_bytes: int = 0,
+        retry_bytes: int = 0,
+        failed_bytes: int = 0,
+        stage: str = "other",
+    ) -> None:
+        ob = int(ok_bytes)
+        rb = int(retry_bytes)
+        fb = int(failed_bytes)
         with self._lock:
             self.requests += 1
-            self.ok_bytes += int(ok_bytes)
-            self.retry_bytes += int(retry_bytes)
-            self.failed_bytes += int(failed_bytes)
+            self.ok_bytes += ob
+            self.retry_bytes += rb
+            self.failed_bytes += fb
+            if ob:
+                st = stage if stage in self.stages else stage
+                self.stages[st] = self.stages.get(st, 0) + ob
+            if rb:
+                self.stages["retry"] += rb
+            if fb:
+                self.stages["failed"] += fb
 
     @property
     def total_bytes(self) -> int:
         with self._lock:
             return self.ok_bytes + self.retry_bytes + self.failed_bytes
 
-    def to_dict(self) -> dict[str, int]:
+    def to_dict(self) -> dict[str, Any]:
         with self._lock:
             return {
                 "requests": self.requests,
@@ -82,6 +160,7 @@ class _HttpStats:
                 "retry_bytes": self.retry_bytes,
                 "failed_bytes": self.failed_bytes,
                 "total_bytes": self.ok_bytes + self.retry_bytes + self.failed_bytes,
+                "stages": dict(self.stages),
             }
 
 
@@ -788,6 +867,7 @@ def head_content_length(
     timeout: float = 20.0,
     *,
     conn_pool: _KeepAlivePool | None = None,
+    http_stats: _HttpStats | None = None,
 ) -> int:
     """Return remote file size via HEAD (falling back to Range: bytes=0-0)."""
     req_hdrs = dict(headers)
@@ -812,6 +892,8 @@ def head_content_length(
     st, _, body, rh = _http_range_get(
         url, "0-0", req_hdrs, timeout, expected_max_bytes=16, require_206=True, conn_pool=conn_pool
     )
+    if http_stats is not None:
+        http_stats.record(ok_bytes=len(body), stage="moov")
     if st == 206 and len(body) <= 16:
         total = _parse_content_range_total(rh.get("content-range"))
         if total and total > 0:
@@ -842,7 +924,7 @@ def fetch_mp4_moov(
     )
     wire += len(head)
     if http_stats is not None:
-        http_stats.record(ok_bytes=len(head))
+        http_stats.record(ok_bytes=len(head), stage="moov")
     if st != 206:
         raise SparseUnsupportedError(f"Server did not honor byte-range request (status={st})")
 
@@ -887,7 +969,7 @@ def fetch_mp4_moov(
     )
     wire += len(tail_buf)
     if http_stats is not None:
-        http_stats.record(ok_bytes=len(tail_buf))
+        http_stats.record(ok_bytes=len(tail_buf), stage="moov")
     if st2 != 206:
         raise SparseUnsupportedError(f"Server did not honor moov range request (status={st2})")
 
@@ -969,7 +1051,7 @@ def _group_batches(spans: list[tuple[int, int]], batch_size: int) -> list[list[t
     cur_len = 6
     for s, e in spans:
         tok = f"{s}-{e}"
-        add_len = len(tok) + (2 if cur else 0)
+        add_len = len(tok) + (1 if cur else 0)
         if cur and (len(cur) >= batch_size or cur_len + add_len > 7000):
             batches.append(cur)
             cur = [(s, e)]
@@ -995,8 +1077,10 @@ def _fetch_single_batch(
     cancel_event: threading.Event | None,
     version_state: dict[str, Any] | None,
     version_lock: threading.Lock | None,
+    stage: str | None = None,
 ) -> tuple[list[bytes], int]:
     """Fetch one range batch, retrying ONLY missing spans and respecting 401/403/429."""
+    eff_stage = stage or _label_to_stage(label)
     collected: dict[tuple[int, int], bytes] = {}
     pending = list(batch)
     wire_bytes = 0
@@ -1031,9 +1115,9 @@ def _fetch_single_batch(
         if not pending:
             break
 
-        # Deduplicate pending spans while preserving order
+        # Deduplicate pending spans while preserving order (compact ',' per RFC 9110 §14.1.2)
         uniq_pending = list(dict.fromkeys(pending))
-        rng_val = ", ".join(f"{s}-{e}" for s, e in uniq_pending)
+        rng_val = ",".join(f"{s}-{e}" for s, e in uniq_pending)
         raw_expected = sum((e - s + 1) for s, e in uniq_pending)
         max_allowed = raw_expected + len(uniq_pending) * 256 + 4096
 
@@ -1050,9 +1134,9 @@ def _fetch_single_batch(
             wire_bytes += len(body)
             if http_stats is not None:
                 if attempt == 0:
-                    http_stats.record(ok_bytes=len(body))
+                    http_stats.record(ok_bytes=len(body), stage=eff_stage)
                 else:
-                    http_stats.record(retry_bytes=len(body))
+                    http_stats.record(retry_bytes=len(body), stage="retry")
 
             if status != 206:
                 raise SparseUnsupportedError(f"Expected HTTP 206 for {label} batch, got {status}")
@@ -1095,7 +1179,7 @@ def _fetch_single_batch(
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if http_stats is not None:
-                http_stats.record(failed_bytes=0)
+                http_stats.record(failed_bytes=0, stage="failed")
             if exc.code in (400, 401, 403, 404):
                 if cancel_event is not None:
                     cancel_event.set()
@@ -1133,6 +1217,7 @@ def fetch_byte_ranges(
     timeout: float = 45.0,
     max_retries: int = 4,
     label: str = "sparse",
+    stage: str | None = None,
     conn_pool: _KeepAlivePool | None = None,
     http_stats: _HttpStats | None = None,
 ) -> tuple[list[bytes], int]:
@@ -1140,6 +1225,7 @@ def fetch_byte_ranges(
     if not spans:
         return [], 0
 
+    eff_stage = stage or _label_to_stage(label)
     batches = _group_batches(spans, batch_size)
     cancel_event = threading.Event()
     version_state: dict[str, Any] = {}
@@ -1157,6 +1243,7 @@ def fetch_byte_ranges(
             timeout=timeout,
             max_retries=max_retries,
             label=label,
+            stage=eff_stage,
             conn_pool=conn_pool,
             http_stats=http_stats,
             cancel_event=cancel_event,
@@ -1214,36 +1301,72 @@ def _chunks_to_adts_bytes(chunks: list[dict[str, Any]], payloads: list[bytes], a
     return b"".join(out)
 
 
+def _pick_audio_window_chunks(
+    chunks: list[dict[str, Any]],
+    frac: float,
+    window_s: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Select chunks spanning ~window_s seconds starting around fraction `frac`."""
+    if not chunks:
+        return []
+    n = len(chunks)
+    min_chunks = min(40, n)
+    max_chunks = min(450, n)
+    start_i = max(0, min(n - 1, int(n * frac)))
+    t0 = float(chunks[start_i].get("pts_s") or 0.0)
+    t_end = t0 + max(1.0, float(window_s))
+    picked: list[dict[str, Any]] = []
+    idx = start_i
+    while idx < n and len(picked) < max_chunks:
+        ch = chunks[idx]
+        picked.append(ch)
+        if len(picked) >= min_chunks and float(ch.get("pts_s") or 0.0) >= t_end:
+            break
+        idx += 1
+    if len(picked) < min_chunks and start_i > 0:
+        back_start = max(0, n - min_chunks)
+        picked = chunks[back_start:]
+    return picked
+
+
 def probe_sparse_audio_loudness(
     url: str,
     audio_track: dict[str, Any],
     headers: dict[str, str],
     *,
     workers: int = 2,
+    window_s: float = 10.0,
+    check_all_three: bool = False,
     conn_pool: _KeepAlivePool | None = None,
     http_stats: _HttpStats | None = None,
 ) -> dict[str, Any]:
-    """Fetch a small slice of AAC chunks via multi-range and measure volume in dB."""
+    """Fetch duration-based ~10s AAC slices via multi-range and measure volume in dB."""
     ffmpeg = _require_tool("ffmpeg")
     chunks = audio_track["chunks"]
     if not chunks:
-        return {"mean_volume_db": -91.0, "max_volume_db": -91.0, "has_speech": False, "wire_bytes": 0}
+        return {
+            "mean_volume_db": -91.0,
+            "max_volume_db": -91.0,
+            "probe_means_db": [],
+            "has_speech": False,
+            "wire_bytes": 0,
+        }
 
     wire_sum = 0
+    probe_means: list[float] = []
 
     def _measure_at(frac: float) -> tuple[float, float]:
         nonlocal wire_sum
-        n_pick = min(150, len(chunks))
-        start_i = max(0, min(len(chunks) - n_pick, int(len(chunks) * frac)))
-        picked = chunks[start_i : start_i + n_pick]
+        picked = _pick_audio_window_chunks(chunks, frac, window_s=window_s)
         spans = [(c["start"], c["end"]) for c in picked]
         payloads, wire = fetch_byte_ranges(
             url,
             spans,
             headers=headers,
-            batch_size=150,
+            batch_size=500,
             workers=workers,
             label="audio_probe",
+            stage="audio_probe",
             conn_pool=conn_pool,
             http_stats=http_stats,
         )
@@ -1256,23 +1379,38 @@ def probe_sparse_audio_loudness(
             timeout=30,
         )
         err = (proc.stderr or b"").decode("utf-8", errors="replace")
-        return (
-            _parse_db_value(err, r"mean_volume:\s*([-\d.inf]+)\s*dB", default=-91.0),
-            _parse_db_value(err, r"max_volume:\s*([-\d.inf]+)\s*dB", default=-91.0),
-        )
+        m_db = _parse_db_value(err, r"mean_volume:\s*([-\d.inf]+)\s*dB", default=-91.0)
+        x_db = _parse_db_value(err, r"max_volume:\s*([-\d.inf]+)\s*dB", default=-91.0)
+        probe_means.append(round(m_db, 2))
+        return m_db, x_db
 
     mean_db, max_db = _measure_at(0.15)
-    if mean_db <= -65.0 and len(chunks) > 400:
-        alt_mean, alt_max = _measure_at(0.50)
-        if alt_mean > mean_db:
-            mean_db, max_db = alt_mean, alt_max
+    if len(chunks) > 80 and (check_all_three or mean_db <= -45.0):
+        for frac in (0.50, 0.80):
+            alt_mean, alt_max = _measure_at(frac)
+            if alt_mean > mean_db:
+                mean_db, max_db = alt_mean, alt_max
 
     return {
         "mean_volume_db": round(mean_db, 2),
         "max_volume_db": round(max_db, 2),
+        "probe_means_db": probe_means,
         "has_speech": bool(mean_db > -65.0),
         "wire_bytes": int(wire_sum),
     }
+
+
+def _read_exact_pipe(stream: Any, n_bytes: int) -> bytes:
+    """Read exactly `n_bytes` from a binary stdout pipe (returns short bytes only on EOF)."""
+    chunks: list[bytes] = []
+    remaining = n_bytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def iter_decoded_annexb_keyframes(
@@ -1282,18 +1420,45 @@ def iter_decoded_annexb_keyframes(
     height: int,
     *,
     batch_size: int = 16,
+    scale_size: tuple[int, int] | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
 ) -> Iterator[tuple[int, Any]]:
-    """Yield `(index, PIL.Image)` decoding at most `batch_size` H.264 IDR frames at once."""
+    """Stream-decode H.264 IDR frames through ONE FFmpeg process with optional crop/scale.
+
+    Falls back to single-frame decoding only for any tail frames missed on short read/error.
+    """
     from PIL import Image
 
+    del batch_size  # kept in signature for backward compatibility
     if not raw_samples:
         return
     ffmpeg = _require_tool("ffmpeg")
-    frame_bytes = int(width) * int(height) * 3
+    src_w, src_h = int(width), int(height)
+
+    vf_parts: list[str] = []
+    eff_w, eff_h = src_w, src_h
+    if crop_box is not None:
+        cx1, cy1, cx2, cy2 = (int(v) for v in crop_box)
+        cx1 = max(0, min(src_w - 2, cx1))
+        cy1 = max(0, min(src_h - 2, cy1))
+        cx2 = max(cx1 + 2, min(src_w, cx2))
+        cy2 = max(cy1 + 2, min(src_h, cy2))
+        cw, ch = cx2 - cx1, cy2 - cy1
+        crop_box = (cx1, cy1, cx2, cy2)
+        vf_parts.append(f"crop={cw}:{ch}:{cx1}:{cy1}")
+        eff_w, eff_h = cw, ch
+
+    if scale_size is not None:
+        out_w, out_h = int(scale_size[0]), int(scale_size[1])
+        vf_parts.append(f"scale={out_w}:{out_h}:flags=bilinear")
+    else:
+        out_w, out_h = eff_w, eff_h
+
+    frame_bytes = out_w * out_h * 3
 
     def _decode_one(raw_s: bytes) -> Any:
         annexb = avcc_sample_to_annexb(raw_s, avcc)
-        proc = subprocess.run(
+        proc1 = subprocess.run(
             [
                 ffmpeg,
                 "-nostdin",
@@ -1316,46 +1481,110 @@ def iter_decoded_annexb_keyframes(
             capture_output=True,
             timeout=30,
         )
-        if proc.returncode != 0 or len(proc.stdout) < frame_bytes:
+        expected1 = src_w * src_h * 3
+        if proc1.returncode != 0 or len(proc1.stdout) < expected1:
             raise SparseUnsupportedError("Failed to decode H.264 keyframe via FFmpeg")
-        return Image.frombytes("RGB", (int(width), int(height)), proc.stdout[:frame_bytes])
+        im = Image.frombytes("RGB", (src_w, src_h), proc1.stdout[:expected1])
+        if crop_box is not None:
+            im = im.crop(crop_box)
+        if scale_size is not None and im.size != (out_w, out_h):
+            im = im.resize((out_w, out_h), Image.Resampling.BILINEAR)
+        return im
 
-    for i in range(0, len(raw_samples), batch_size):
-        chunk = raw_samples[i : i + batch_size]
-        stream_data = b"".join(avcc_sample_to_annexb(s, avcc) for s in chunk)
-        proc = subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "h264",
-                "-i",
-                "pipe:0",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-",
-            ],
-            input=stream_data,
-            capture_output=True,
-            timeout=60,
-        )
-        expected = len(chunk) * frame_bytes
-        if proc.returncode == 0 and len(proc.stdout) == expected:
-            out_buf = proc.stdout
-            for k in range(len(chunk)):
-                off = k * frame_bytes
-                yield (i + k, Image.frombytes("RGB", (int(width), int(height)), out_buf[off : off + frame_bytes]))
-            del out_buf
-        else:
-            for k, raw_s in enumerate(chunk):
-                yield (i + k, _decode_one(raw_s))
+    cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-fps_mode",
+        "passthrough",
+    ]
+    if vf_parts:
+        cmd.extend(["-vf", ",".join(vf_parts)])
+    cmd.extend(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+
+    yielded = 0
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stderr_chunks: list[bytes] = []
+
+    def _writer() -> None:
+        try:
+            assert proc.stdin is not None
+            for raw_s in raw_samples:
+                proc.stdin.write(avcc_sample_to_annexb(raw_s, avcc))
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        while True:
+            ch = proc.stderr.read(4096)
+            if not ch:
+                break
+            stderr_chunks.append(ch)
+
+    w_thread = threading.Thread(target=_writer, daemon=True)
+    e_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    w_thread.start()
+    e_thread.start()
+
+    aborted_early = False
+    try:
+        assert proc.stdout is not None
+        while yielded < len(raw_samples):
+            buf = _read_exact_pipe(proc.stdout, frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            im = Image.frombytes("RGB", (out_w, out_h), buf)
+            idx_out = yielded
+            yielded += 1
+            yield (idx_out, im)
+    except GeneratorExit:
+        aborted_early = True
+        raise
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if (aborted_early or yielded < len(raw_samples)) and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=5.0)
+        w_thread.join(timeout=5.0)
+        e_thread.join(timeout=5.0)
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    if yielded < len(raw_samples):
+        for k in range(yielded, len(raw_samples)):
+            yield (k, _decode_one(raw_samples[k]))
 
 
 def decode_annexb_keyframes(
@@ -1370,6 +1599,43 @@ def decode_annexb_keyframes(
     return [img for _, img in iter_decoded_annexb_keyframes(raw_samples, avcc, width, height, batch_size=batch_size)]
 
 
+def _is_black_frame_arr(arr: Any) -> bool:
+    import numpy as np
+
+    f = np.asarray(arr, dtype=np.float32)
+    luma = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+    return bool(float(luma.mean()) < 12.0 and float(np.percentile(luma, 95.0)) < 25.0)
+
+
+def _has_camera_chalkboard_roi(im: Any) -> bool:
+    import numpy as np
+    from PIL import Image
+
+    from vision.blackboard import detect_blackboard_bbox
+    from vision.slide_dedup import _rgb_max_min
+
+    w, h = im.size
+    fallback_box = (
+        max(0, int(round(w * 0.42))),
+        max(0, int(round(h * 0.09))),
+        min(w, int(round(w * 0.98))),
+        min(h, int(round(h * 0.88))),
+    )
+    bbox = detect_blackboard_bbox(im)
+    if bbox == fallback_box or bbox[2] < int(round(w * 0.65)):
+        return False
+    crop_s = im.crop(bbox).convert("RGB").resize((160, 100), Image.Resampling.BILINEAR)
+    carr = np.asarray(crop_s, dtype=np.float32)
+    cr, cg, cb = carr[:, :, 0], carr[:, :, 1], carr[:, :, 2]
+    cluma = 0.299 * cr + 0.587 * cg + 0.114 * cb
+    cmx, cmn = _rgb_max_min(carr)
+    cchroma = cmx - cmn
+    dark_board_ratio = float(
+        ((cluma >= 16.0) & (cluma <= 115.0) & ((cg - cr) >= -8.0) & ((cg - cb) >= -10.0) & (cchroma <= 65.0)).mean()
+    )
+    return dark_board_ratio >= 0.25
+
+
 def probe_sparse_stream_role(
     url: str,
     video_track: dict[str, Any],
@@ -1379,25 +1645,95 @@ def probe_sparse_stream_role(
     http_stats: _HttpStats | None = None,
 ) -> dict[str, Any]:
     """Sample 3 keyframes via multi-range to classify PPT vs classroom/chalkboard."""
+    import numpy as np
+
+    from vision.slide_dedup import to_canonical_rgb
+
     kfs = video_track["keyframes"]
     if not kfs:
-        return {"ppt_score": 0.0, "roles": [], "wire_bytes": 0}
+        return {
+            "ppt_score": 0.0,
+            "roles": [],
+            "wire_bytes": 0,
+            "is_all_black": False,
+            "is_camera_like": False,
+            "picked_indices": [],
+            "thumbs": [],
+        }
     picks = sorted({max(0, min(len(kfs) - 1, int(len(kfs) * frac))) for frac in (0.15, 0.45, 0.75)})
     spans = [(kfs[i]["start"], kfs[i]["end"]) for i in picks]
     payloads, wire = fetch_byte_ranges(
-        url, spans, headers=headers, batch_size=3, workers=1, label="role_probe", conn_pool=conn_pool, http_stats=http_stats
+        url,
+        spans,
+        headers=headers,
+        batch_size=3,
+        workers=1,
+        label="role_probe",
+        stage="role_probe",
+        conn_pool=conn_pool,
+        http_stats=http_stats,
     )
     scores: list[float] = []
     roles: list[str] = []
+    black_flags: list[bool] = []
+    cam_flags: list[bool] = []
+    thumbs: list[Any] = []
     for _, im in iter_decoded_annexb_keyframes(payloads, video_track["avcc"], video_track["width"], video_track["height"], batch_size=3):
         sc, role = _score_ppt_frame(im)
         scores.append(sc)
         roles.append(role)
+        thumb_u8 = to_canonical_rgb(im).astype(np.uint8)
+        thumbs.append(thumb_u8)
+        black_flags.append(_is_black_frame_arr(thumb_u8))
+        cam_flags.append(role != "direct_ppt" and _has_camera_chalkboard_roi(im))
     return {
         "ppt_score": round(float(statistics.median(scores)) if scores else 0.0, 3),
         "roles": roles,
         "wire_bytes": int(wire),
+        "is_all_black": bool(black_flags) and all(black_flags),
+        "is_camera_like": sum(1 for f in cam_flags if f) >= max(1, (len(cam_flags) + 1) // 2) and roles.count("direct_ppt") == 0,
+        "picked_indices": picks,
+        "thumbs": thumbs,
     }
+
+
+def _prefer_teacher_audio(
+    ppt: dict[str, Any], teacher: dict[str, Any], p_loud: dict[str, Any], t_loud: dict[str, Any],
+    target_s: float,
+) -> bool:
+    """Prefer speech and material coverage shortfall before choosing smaller AAC bytes."""
+    p_speech = bool(p_loud["has_speech"])
+    t_speech = bool(t_loud["has_speech"])
+    if p_speech != t_speech:
+        return t_speech
+    # When both tracks are silent, always pick smaller AAC payload (avoid noise-floor 48 kHz trap).
+    if not p_speech and not t_speech:
+        return int(teacher["total_bytes"]) < int(ppt["total_bytes"])
+
+    def coverage(track: dict[str, Any]) -> float:
+        start = float(track.get("start_offset_s") or 0)
+        end = start + float(track["duration_s"])
+        return max(0.0, min(target_s, end) - max(0.0, start))
+
+    cov_p = coverage(ppt)
+    cov_t = coverage(teacher)
+
+    def _is_short(cov: float) -> bool:
+        if target_s <= 0.0:
+            return False
+        ratio = cov / target_s
+        return ratio < 0.90 or (ratio < 0.98 and (target_s - cov) > 15.0)
+
+    short_p = _is_short(cov_p)
+    short_t = _is_short(cov_t)
+    if short_p != short_t:
+        return short_p
+    if abs(cov_t - cov_p) > 15.0:
+        return cov_t > cov_p
+    gain = float(t_loud["mean_volume_db"]) - float(p_loud["mean_volume_db"])
+    if abs(gain) > 6.0:
+        return gain > 0
+    return int(teacher["total_bytes"]) < int(ppt["total_bytes"])
 
 
 def extract_sparse_audio_to_mp3(
@@ -1406,25 +1742,35 @@ def extract_sparse_audio_to_mp3(
     out_mp3_path: Path,
     *,
     headers: dict[str, str],
-    bitrate: str = "96k",
+    bitrate: str = DEFAULT_AUDIO_BITRATE,
     workers: int = 2,
-    batch_size: int = 250,
+    batch_size: int = 500,
     max_duration_s: float = 0.0,
+    start_time_s: float | None = None,
+    end_time_s: float | None = None,
     source_role: str = "ppt",
     conn_pool: _KeepAlivePool | None = None,
     http_stats: _HttpStats | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Stream AAC chunks in bounded sliding windows directly to disk, then encode mono MP3."""
+    """Pipeline AAC multi-range download straight into ffmpeg stdin -> mono MP3 (zero temp AAC)."""
     ffmpeg = _require_tool("ffmpeg")
+    sample_rate = _mp3_sample_rate(bitrate)
     mp3_path = Path(out_mp3_path).resolve()
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_aac = mp3_path.with_name(f".tmp_sparse_{os.getpid()}.aac")
 
     all_chunks = audio_track["chunks"]
     expected_total_samples = int(audio_track.get("expected_samples") or sum(len(c["sample_sizes"]) for c in all_chunks))
-    if max_duration_s and max_duration_s > 0.0:
+    clip_limit_s = 0.0
+    if start_time_s is not None and end_time_s is not None:
+        t0 = max(0.0, float(start_time_s))
+        t1 = max(t0, float(end_time_s))
+        chunks = [c for c in all_chunks if (t0 - 0.5) <= float(c["pts_s"]) <= (t1 + 0.5)]
+        expected_samples = sum(len(c["sample_sizes"]) for c in chunks)
+        clip_limit_s = max(0.0, t1 - t0)
+    elif max_duration_s and max_duration_s > 0.0:
         chunks = [c for c in all_chunks if float(c["pts_s"]) <= float(max_duration_s) + 0.5]
         expected_samples = sum(len(c["sample_sizes"]) for c in chunks)
+        clip_limit_s = float(max_duration_s)
     else:
         chunks = all_chunks
         expected_samples = expected_total_samples
@@ -1441,6 +1787,27 @@ def extract_sparse_audio_to_mp3(
     fi = audio_track["aac_cfg"]["sampling_freq_index"]
     cc = audio_track["aac_cfg"]["channel_config"]
 
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y", "-f", "aac", "-i", "pipe:0"]
+    if clip_limit_s > 0.0:
+        cmd.extend(["-t", f"{clip_limit_s:.3f}"])
+    cmd.extend(
+        [
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            str(bitrate),
+            "-compression_level",
+            "5",
+            "-af",
+            "silencedetect=noise=-55dB:d=5,volumedetect",
+            str(mp3_path),
+        ]
+    )
+
     cancel_event = threading.Event()
     version_state: dict[str, Any] = {}
     version_lock = threading.Lock()
@@ -1449,58 +1816,100 @@ def extract_sparse_audio_to_mp3(
     done_spans = 0
     start_wall = time.monotonic()
     last_log = start_wall
+    stderr_chunks: list[bytes] = []
+    completed_ok = False
+    pipe_broken = False
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        while True:
+            ch = proc.stderr.read(4096)
+            if not ch:
+                break
+            stderr_chunks.append(ch)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    def _fetch_group(b: list[tuple[int, int]]) -> tuple[list[bytes], int]:
+        return _fetch_single_batch(
+            url,
+            b,
+            headers=headers,
+            timeout=45.0,
+            max_retries=4,
+            label="audio",
+            stage="audio",
+            conn_pool=conn_pool,
+            http_stats=http_stats,
+            cancel_event=cancel_event,
+            version_state=version_state,
+            version_lock=version_lock,
+        )
+
+    def _write_group(grp: list[dict[str, Any]], payloads: list[bytes], wb: int) -> None:
+        nonlocal wire_total, done_spans, received_samples, pipe_broken, last_log
+        wire_total += wb
+        done_spans += len(grp)
+        adts_parts: list[bytes] = []
+        for ch, raw in zip(grp, payloads):
+            p = 0
+            for sz in ch["sample_sizes"]:
+                sample = raw[p : p + sz]
+                p += sz
+                if sample:
+                    adts_parts.append(wrap_aac_adts(sample, object_type=aot, freq_idx=fi, chan_cfg=cc))
+                    received_samples += 1
+        if adts_parts and not pipe_broken and proc.stdin is not None:
+            try:
+                proc.stdin.write(b"".join(adts_parts))
+            except (BrokenPipeError, OSError):
+                pipe_broken = True
+
+        now = time.monotonic()
+        if (now - last_log) >= 3.0:
+            elapsed = max(0.001, now - start_wall)
+            mb = wire_total / 1048576.0
+            print(
+                f"  [SPARSE] audio: {done_spans}/{len(chunks)} chunks "
+                f"({mb:.2f} MiB, {mb / elapsed:.2f} MiB/s, {workers}c)",
+                flush=True,
+            )
+            last_log = now
 
     try:
-        window_size = max(1, int(workers) * 2)
-        with tmp_aac.open("wb") as fh:
-            for w_start in range(0, len(batches), window_size):
-                w_batches = batches[w_start : w_start + window_size]
-                w_groups = chunk_groups[w_start : w_start + window_size]
+        max_in_flight = max(1, int(workers) * 2)
+        if len(batches) <= 1 or workers <= 1:
+            for b, grp in zip(batches, chunk_groups):
+                payloads, wb = _fetch_group(b)
+                _write_group(grp, payloads, wb)
+        else:
+            in_flight: collections.deque[tuple[list[dict[str, Any]], Any]] = collections.deque()
+            next_i = 0
+            with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+                while next_i < len(batches) and len(in_flight) < max_in_flight:
+                    in_flight.append((chunk_groups[next_i], pool.submit(_fetch_group, batches[next_i])))
+                    next_i += 1
+                while in_flight:
+                    grp, fut = in_flight.popleft()
+                    payloads, wb = fut.result()
+                    if next_i < len(batches):
+                        in_flight.append((chunk_groups[next_i], pool.submit(_fetch_group, batches[next_i])))
+                        next_i += 1
+                    _write_group(grp, payloads, wb)
 
-                def _fetch_group(b: list[tuple[int, int]]) -> tuple[list[bytes], int]:
-                    return _fetch_single_batch(
-                        url,
-                        b,
-                        headers=headers,
-                        timeout=45.0,
-                        max_retries=4,
-                        label="audio",
-                        conn_pool=conn_pool,
-                        http_stats=http_stats,
-                        cancel_event=cancel_event,
-                        version_state=version_state,
-                        version_lock=version_lock,
-                    )
-
-                if len(w_batches) == 1 or workers <= 1:
-                    w_results = [_fetch_group(b) for b in w_batches]
-                else:
-                    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-                        w_results = list(pool.map(_fetch_group, w_batches))
-
-                for grp, (payloads, wb) in zip(w_groups, w_results):
-                    wire_total += wb
-                    done_spans += len(grp)
-                    for ch, raw in zip(grp, payloads):
-                        p = 0
-                        for sz in ch["sample_sizes"]:
-                            sample = raw[p : p + sz]
-                            p += sz
-                            if sample:
-                                fh.write(wrap_aac_adts(sample, object_type=aot, freq_idx=fi, chan_cfg=cc))
-                                received_samples += 1
-                del w_results
-
-                now = time.monotonic()
-                if (now - last_log) >= 3.0:
-                    elapsed = max(0.001, now - start_wall)
-                    mb = wire_total / 1048576.0
-                    print(
-                        f"  [SPARSE] audio: {done_spans}/{len(chunks)} chunks "
-                        f"({mb:.2f} MiB, {mb / elapsed:.2f} MiB/s, {workers}c)",
-                        flush=True,
-                    )
-                    last_log = now
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        rc = proc.wait(timeout=300)
+        err_thread.join(timeout=10.0)
+        stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        completed_ok = True
 
         elapsed_a = max(0.001, time.monotonic() - start_wall)
         print(
@@ -1509,33 +1918,13 @@ def extract_sparse_audio_to_mp3(
             flush=True,
         )
 
-        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y", "-f", "aac", "-i", str(tmp_aac)]
-        if max_duration_s and max_duration_s > 0.0:
-            cmd.extend(["-t", f"{float(max_duration_s):.3f}"])
-        cmd.extend(
-            [
-                "-ac",
-                "1",
-                "-ar",
-                "44100",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                str(bitrate),
-                "-af",
-                "silencedetect=noise=-55dB:d=5,volumedetect",
-                str(mp3_path),
-            ]
-        )
-        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=300)
-        stderr = proc.stderr or ""
         silence_spans = _parse_silence_spans(stderr)
         mean_db = _parse_db_value(stderr, r"mean_volume:\s*([-\d.inf]+)\s*dB", default=-91.0)
         max_db = _parse_db_value(stderr, r"max_volume:\s*([-\d.inf]+)\s*dB", default=-91.0)
         max_rms = 0.0 if max_db <= -90.0 else round(32767.0 * (10.0 ** (max_db / 20.0)), 2)
 
         file_bytes = mp3_path.stat().st_size if mp3_path.is_file() else 0
-        probe = probe_audio_fast(mp3_path) if (proc.returncode == 0 and mp3_path.is_file()) else {}
+        probe = probe_audio_fast(mp3_path) if (rc == 0 and mp3_path.is_file()) else {}
         audio_sec = float(probe.get("duration_s") or 0.0)
 
         return (
@@ -1547,7 +1936,7 @@ def extract_sparse_audio_to_mp3(
                 "expected_samples": int(expected_samples),
                 "received_samples": int(received_samples),
                 "file_bytes": int(file_bytes),
-                "sample_rate": 44100,
+                "sample_rate": int(probe.get("sample_rate") or sample_rate),
                 "channels": 1,
                 "bitrate": str(bitrate),
                 "source_role": str(source_role),
@@ -1557,16 +1946,37 @@ def extract_sparse_audio_to_mp3(
                 "silence_alert": bool(max_rms < 20.0),
                 "silence_spans": silence_spans,
                 "dropped_sec": 0.0,
-                "writer_error": None if proc.returncode == 0 else (stderr.strip()[:400] or f"ffmpeg_exit_{proc.returncode}"),
-                "ffmpeg_returncode": int(proc.returncode),
+                "writer_error": None if rc == 0 else (stderr.strip()[:400] or f"ffmpeg_exit_{rc}"),
+                "ffmpeg_returncode": int(rc),
                 "drain_timeout": False,
             },
             int(wire_total),
         )
     finally:
-        if tmp_aac.is_file():
+        cancel_event.set()
+        if proc.stdin is not None and not proc.stdin.closed:
             try:
-                tmp_aac.unlink()
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        err_thread.join(timeout=5.0)
+        if proc.stderr is not None and not proc.stderr.closed:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+        if not completed_ok and mp3_path.is_file():
+            try:
+                mp3_path.unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -1835,20 +2245,30 @@ def ingest_sparse_streams(
     ppt_interval_s: float = 6.0,
     max_bb_frames: int = 75,
     audio_source: str = "auto",
-    audio_bitrate: str = "96k",
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
     trim_ppt_margins_flag: bool = False,
     no_blackboard: bool = False,
     max_lecture_minutes: float = 0.0,
     workers: int = 2,
     run_id: str | None = None,
     legacy_flat: bool = False,
+    skip_empty_room: bool = True,
+    time_range: tuple[float, float] | None = None,
+    no_audio: bool = False,
 ) -> dict[str, Any]:
-    """Sparse dual/single remote MP4 ingestion with bounded RAM & adaptive refinement."""
+    """Sparse dual/single remote MP4 ingestion with bounded RAM, streaming decode & adaptive refinement."""
+    import numpy as np
+
     from vision.blackboard import BlackboardTracker
-    from vision.slide_dedup import SlideDeduplicator, to_canonical_rgb, trim_ppt_margins
+    from vision.slide_dedup import SlideDeduplicator, compute_slide_metrics, trim_ppt_margins
 
     if not stream_urls:
         raise ValueError("ingest_sparse_streams requires at least 1 stream URL")
+    if time_range is not None and legacy_flat:
+        # A standalone flat clip is supported, but it must not replace an existing recording.
+        target = Path(session_dir)
+        if any((target / name).exists() for name in ("manifest.json", "current.json", "audio.mp3", "slides", "blackboard")):
+            raise ValueError("Use a fresh directory for a flat time-range clip")
 
     t_start_wall = time.monotonic()
     urls = list(stream_urls[:2])
@@ -1862,7 +2282,7 @@ def ingest_sparse_streams(
         stream_entries: list[dict[str, Any]] = []
         for idx, u in enumerate(urls):
             uh = _headers_for_url(headers, u)
-            sz = head_content_length(u, uh, conn_pool=conn_pool)
+            sz = head_content_length(u, uh, conn_pool=conn_pool, http_stats=http_stats)
             original_total_bytes += sz
             moov, w_moov = fetch_mp4_moov(u, uh, sz, conn_pool=conn_pool, http_stats=http_stats)
             wire_bytes += w_moov
@@ -1888,7 +2308,8 @@ def ingest_sparse_streams(
                 flush=True,
             )
 
-        # Step 2: Classify PPT vs teacher stream roles visually (never by file size alone!)
+        # Step 2: Classify PPT vs teacher stream roles visually with camera role-swap guard
+        role_by_idx: dict[int, dict[str, Any]] = {}
         if len(stream_entries) == 1:
             ppt_entry = stream_entries[0]
             teacher_entry = None
@@ -1896,6 +2317,7 @@ def ingest_sparse_streams(
             role_info = probe_sparse_stream_role(
                 ppt_entry["url"], ppt_entry["video"], ppt_entry["headers"], conn_pool=conn_pool, http_stats=http_stats
             )
+            role_by_idx[ppt_entry["idx"]] = role_info
             wire_bytes += role_info["wire_bytes"]
             single_primary_role = max(set(role_info["roles"]), key=role_info["roles"].count) if role_info["roles"] else "direct_ppt"
         else:
@@ -1903,75 +2325,72 @@ def ingest_sparse_streams(
             single_primary_role = "direct_ppt"
             max_px = max(e["video"]["width"] * e["video"]["height"] for e in stream_entries)
             min_px = min(e["video"]["width"] * e["video"]["height"] for e in stream_entries)
-            scored: list[tuple[float, int, dict[str, Any]]] = []
+            scored: list[tuple[float, int, dict[str, Any], dict[str, Any]]] = []
             for e in stream_entries:
                 ri = probe_sparse_stream_role(
                     e["url"], e["video"], e["headers"], conn_pool=conn_pool, http_stats=http_stats
                 )
+                role_by_idx[e["idx"]] = ri
                 wire_bytes += ri["wire_bytes"]
                 sc = float(ri["ppt_score"])
                 px = e["video"]["width"] * e["video"]["height"]
                 if min_px > 0 and max_px >= 1.5 * min_px and px == max_px:
                     sc += 0.35
-                scored.append((sc, -e["total_bytes"], e))
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            ppt_entry = scored[0][2]
-            teacher_entry = scored[1][2]
+                scored.append((sc, -e["total_bytes"], e, ri))
+
+            e0, ri0 = scored[0][2], scored[0][3]
+            e1, ri1 = scored[1][2], scored[1][3]
+            dp0 = ri0["roles"].count("direct_ppt") > len(ri0["roles"]) / 2.0 if ri0["roles"] else False
+            dp1 = ri1["roles"].count("direct_ppt") > len(ri1["roles"]) / 2.0 if ri1["roles"] else False
+            same_res = (
+                e0["video"]["width"] == e1["video"]["width"]
+                and e0["video"]["height"] == e1["video"]["height"]
+            )
+            if dp0 != dp1:
+                ppt_entry, teacher_entry = (e0, e1) if dp0 else (e1, e0)
+            elif (
+                ri0["is_camera_like"]
+                and (not ri1["is_camera_like"])
+                and (ri1["is_all_black"] or (same_res and e0["total_bytes"] >= 3 * e1["total_bytes"]))
+            ):
+                ppt_entry, teacher_entry = e1, e0
+            elif (
+                ri1["is_camera_like"]
+                and (not ri0["is_camera_like"])
+                and (ri0["is_all_black"] or (same_res and e1["total_bytes"] >= 3 * e0["total_bytes"]))
+            ):
+                ppt_entry, teacher_entry = e0, e1
+            else:
+                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                ppt_entry = scored[0][2]
+                teacher_entry = scored[1][2]
 
         # True source course duration comes from video tracks (never shrunk to shorter audio!)
         source_video_duration_s = max(float(e["video"]["duration_s"] or e["duration_s"]) for e in stream_entries)
         max_lecture_sec = max(0.0, float(max_lecture_minutes or 0.0) * 60.0)
-        effective_limit_s = (
-            max_lecture_sec if (max_lecture_sec > 0.0 and max_lecture_sec < source_video_duration_s - 0.5) else 0.0
-        )
-        target_duration_s = effective_limit_s if effective_limit_s > 0.0 else source_video_duration_s
-
-        # Step 3: Select primary speech audio track (prefer smaller stream on tie)
-        pref = (audio_source or "auto").strip().lower()
-        has_ppt_a = ppt_entry["audio"] is not None
-        has_tea_a = teacher_entry is not None and teacher_entry["audio"] is not None
-        if pref == "ppt" and has_ppt_a:
-            audio_entry, audio_role = ppt_entry, "ppt"
-        elif pref == "teacher" and has_tea_a and teacher_entry is not None:
-            audio_entry, audio_role = teacher_entry, "teacher"
-        elif has_ppt_a and not has_tea_a:
-            audio_entry, audio_role = ppt_entry, "ppt"
-        elif has_tea_a and not has_ppt_a and teacher_entry is not None:
-            audio_entry, audio_role = teacher_entry, "teacher"
-        elif not has_ppt_a and not has_tea_a:
-            raise SparseUnsupportedError("No supported AAC audio track found in streams")
+        is_time_clip = time_range is not None
+        clip_start_s = 0.0
+        clip_end_s = source_video_duration_s
+        if is_time_clip and time_range is not None:
+            clip_start_s = max(0.0, float(time_range[0]))
+            clip_end_s = min(source_video_duration_s, float(time_range[1]))
+            if clip_end_s <= clip_start_s:
+                raise ValueError(f"Invalid time_range {time_range} for video duration {source_video_duration_s:.1f}s")
+            effective_limit_s = 0.0
+            target_duration_s = clip_end_s - clip_start_s
         else:
-            assert teacher_entry is not None
-            p_loud = probe_sparse_audio_loudness(
-                ppt_entry["url"], ppt_entry["audio"], ppt_entry["headers"],
-                workers=min(2, workers), conn_pool=conn_pool, http_stats=http_stats,
+            effective_limit_s = (
+                max_lecture_sec if (max_lecture_sec > 0.0 and max_lecture_sec < source_video_duration_s - 0.5) else 0.0
             )
-            t_loud = probe_sparse_audio_loudness(
-                teacher_entry["url"], teacher_entry["audio"], teacher_entry["headers"],
-                workers=min(2, workers), conn_pool=conn_pool, http_stats=http_stats,
-            )
-            wire_bytes += p_loud["wire_bytes"] + t_loud["wire_bytes"]
-            print(
-                f"[SPARSE] Audio loudness probe: ppt={p_loud['mean_volume_db']}dB "
-                f"teacher={t_loud['mean_volume_db']}dB",
-                flush=True,
-            )
-            if p_loud["has_speech"] and not t_loud["has_speech"]:
-                audio_entry, audio_role = ppt_entry, "ppt"
-            elif t_loud["has_speech"] and not p_loud["has_speech"]:
-                audio_entry, audio_role = teacher_entry, "teacher"
-            elif p_loud["mean_volume_db"] >= t_loud["mean_volume_db"] - 6.0 and ppt_entry["total_bytes"] <= teacher_entry["total_bytes"]:
-                audio_entry, audio_role = ppt_entry, "ppt"
-            elif t_loud["mean_volume_db"] > p_loud["mean_volume_db"] + 6.0:
-                audio_entry, audio_role = teacher_entry, "teacher"
-            else:
-                audio_entry, audio_role = (
-                    (ppt_entry, "ppt") if ppt_entry["total_bytes"] <= teacher_entry["total_bytes"] else (teacher_entry, "teacher")
-                )
+            target_duration_s = effective_limit_s if effective_limit_s > 0.0 else source_video_duration_s
 
-        # Prepare output directory
+        # Prepare output directory early so preflight skip can write manifest cleanly
         s_dir = Path(session_dir).resolve()
         actual_run_id = run_id or VersionedRunStore.make_run_id()
+        if is_time_clip and not legacy_flat:
+            clip_dir = (s_dir / "runs" / actual_run_id).resolve()
+            if clip_dir.parent != s_dir / "runs" or (clip_dir / "manifest.json").exists():
+                raise ValueError("Time-range clips require a new run ID")
         if legacy_flat:
             artifact_dir = s_dir
             for sub in ("slides", "blackboard", "sheets"):
@@ -1985,30 +2404,369 @@ def ingest_sparse_streams(
         manifest_path = artifact_dir / "manifest.json"
         attempt_path = artifact_dir / "attempt.json"
 
-        # Step 4: Stream full 1.0x audio to disk in bounded batches
-        print(
-            f"[INFO] [{session_name}] Sparse extracting audio from {audio_role} stream "
-            f"({audio_entry['audio']['total_bytes'] / 1048576.0:.2f} MiB raw AAC)...",
-            flush=True,
-        )
-        audio_stats, w_audio = extract_sparse_audio_to_mp3(
-            audio_entry["url"],
-            audio_entry["audio"],
-            audio_path,
-            headers=audio_entry["headers"],
-            bitrate=audio_bitrate,
-            workers=workers,
-            batch_size=250,
-            max_duration_s=effective_limit_s,
-            source_role=audio_role,
-            conn_pool=conn_pool,
-            http_stats=http_stats,
-        )
-        wire_bytes += w_audio
+        def _entry_meta(e: dict[str, Any] | None) -> dict[str, Any] | None:
+            if e is None:
+                return None
+            return {
+                "width": e["video"]["width"],
+                "height": e["video"]["height"],
+                "video_codec": e["video"]["codec"],
+                "audio_codec": e["audio"]["codec"] if e["audio"] else None,
+                "audio_bytes": e["audio"]["total_bytes"] if e["audio"] else None,
+                "audio_duration_s": e["audio"]["duration_s"] if e["audio"] else None,
+                "duration_s": e["duration_s"],
+                "start_offset_s": e["video"].get("start_offset_s", 0.0),
+                "file_bytes": e["total_bytes"],
+            }
 
-        # Step 5: Two-pass low-budget adaptive PPT keyframe fetch + streaming bounded-memory dedup
+        def _thumbs_static_ppt(thumbs: list[Any]) -> bool:
+            if len(thumbs) < 2:
+                return False
+            for k in range(len(thumbs) - 1):
+                m = compute_slide_metrics(thumbs[k], thumbs[k + 1])
+                if m["ssim_mean"] < 0.985 or m["mad"] > 1.5:
+                    return False
+            return True
+
+        def _thumbs_static_camera(thumbs: list[Any]) -> bool:
+            if len(thumbs) < 2:
+                return False
+            for k in range(len(thumbs) - 1):
+                m = compute_slide_metrics(thumbs[k], thumbs[k + 1], mask_osd=True)
+                if m["ssim_mean"] < 0.95 or m["changed_px_t35"] >= 600 or m["chroma_px_t40"] >= 40:
+                    return False
+            return True
+
+        # Step 2.5: Strict 3-way AND empty-room preflight gate (0 extra bytes on normal lectures!)
+        cached_p_loud: dict[str, Any] | None = None
+        cached_t_loud: dict[str, Any] | None = None
+        if skip_empty_room and (not is_time_clip) and (not no_audio) and teacher_entry is not None:
+            ppt_ri = role_by_idx[ppt_entry["idx"]]
+            tea_ri = role_by_idx[teacher_entry["idx"]]
+            ppt_candidate_empty = _thumbs_static_ppt(ppt_ri["thumbs"]) and (
+                bool(ppt_ri["is_all_black"])
+                or (ppt_entry["total_bytes"] < 50 * 1024 * 1024 and source_video_duration_s >= 300.0)
+            )
+            if ppt_candidate_empty:
+                # Gate 3: check 3x10s audio on BOTH streams (reused in Step 3 if not skipped!)
+                if ppt_entry["audio"] is not None:
+                    cached_p_loud = probe_sparse_audio_loudness(
+                        ppt_entry["url"],
+                        ppt_entry["audio"],
+                        ppt_entry["headers"],
+                        workers=min(2, workers),
+                        check_all_three=True,
+                        conn_pool=conn_pool,
+                        http_stats=http_stats,
+                    )
+                    wire_bytes += cached_p_loud["wire_bytes"]
+                if teacher_entry["audio"] is not None:
+                    cached_t_loud = probe_sparse_audio_loudness(
+                        teacher_entry["url"],
+                        teacher_entry["audio"],
+                        teacher_entry["headers"],
+                        workers=min(2, workers),
+                        check_all_three=True,
+                        conn_pool=conn_pool,
+                        http_stats=http_stats,
+                    )
+                    wire_bytes += cached_t_loud["wire_bytes"]
+
+                def _loud_quiet(ld: dict[str, Any] | None) -> bool:
+                    if ld is None:
+                        return True
+                    means = ld.get("probe_means_db") or [ld["mean_volume_db"]]
+                    return all(float(v) <= -45.0 for v in means)
+
+                if _loud_quiet(cached_p_loud) and _loud_quiet(cached_t_loud):
+                    # Expand visual probe from 3 -> 7 frames (0.05, 0.15, 0.35, 0.45, 0.65, 0.75, 0.95)
+                    def _fetch_extra_thumbs(
+                        entry: dict[str, Any], ri: dict[str, Any], stage_name: str
+                    ) -> list[Any]:
+                        nonlocal wire_bytes
+                        kfs = entry["video"]["keyframes"]
+                        existing_map = {
+                            int(ri["picked_indices"][i]): ri["thumbs"][i]
+                            for i in range(len(ri["picked_indices"]))
+                        }
+                        extra_idxs = sorted(
+                            {
+                                max(0, min(len(kfs) - 1, int(len(kfs) * frac)))
+                                for frac in (0.05, 0.35, 0.65, 0.95)
+                            }
+                            - set(existing_map.keys())
+                        )
+                        if extra_idxs:
+                            ex_spans = [(kfs[i]["start"], kfs[i]["end"]) for i in extra_idxs]
+                            ex_pay, ex_wire = fetch_byte_ranges(
+                                entry["url"],
+                                ex_spans,
+                                headers=entry["headers"],
+                                batch_size=len(extra_idxs),
+                                workers=1,
+                                label=stage_name,
+                                stage=stage_name,
+                                conn_pool=conn_pool,
+                                http_stats=http_stats,
+                            )
+                            wire_bytes += ex_wire
+                            for j, im in iter_decoded_annexb_keyframes(
+                                ex_pay,
+                                entry["video"]["avcc"],
+                                entry["video"]["width"],
+                                entry["video"]["height"],
+                                scale_size=(400, 300),
+                            ):
+                                existing_map[extra_idxs[j]] = np.asarray(im, dtype=np.uint8)
+                        return [existing_map[k] for k in sorted(existing_map.keys())]
+
+                    ppt_all_thumbs = _fetch_extra_thumbs(ppt_entry, ppt_ri, "role_probe")
+                    cam_all_thumbs = _fetch_extra_thumbs(teacher_entry, tea_ri, "blackboard_probe")
+                    ppt_ok_empty = _thumbs_static_ppt(ppt_all_thumbs) and (
+                        (not ppt_ri["is_all_black"]) or all(_is_black_frame_arr(t) for t in ppt_all_thumbs)
+                    )
+                    cam_ok_empty = _thumbs_static_camera(cam_all_thumbs)
+                    if ppt_ok_empty and cam_ok_empty:
+                        savings_ratio = round(max(0.0, 1.0 - (wire_bytes / float(max(1, original_total_bytes)))), 4)
+                        p_mean = cached_p_loud["mean_volume_db"] if cached_p_loud else -91.0
+                        t_mean = cached_t_loud["mean_volume_db"] if cached_t_loud else -91.0
+                        p_max = cached_p_loud["max_volume_db"] if cached_p_loud else -91.0
+                        t_max = cached_t_loud["max_volume_db"] if cached_t_loud else -91.0
+                        empty_audio = {
+                            "out_mp3_path": None,
+                            "skipped": True,
+                            "skip_reason": "empty_room_skipped",
+                            "audio_sec": 0.0,
+                            "file_bytes": 0,
+                            "expected_samples": 0,
+                            "received_samples": 0,
+                            "mean_volume_db": max(p_mean, t_mean),
+                            "max_volume_db": max(p_max, t_max),
+                            "max_rms": 0.0,
+                            "silence_alert": True,
+                            "silence_spans": [],
+                            "dropped_sec": 0.0,
+                            "writer_error": None,
+                            "ffmpeg_returncode": None,
+                            "drain_timeout": False,
+                        }
+                        manifest = {
+                            "schema_version": "3.3.0",
+                            "run_id": actual_run_id if not legacy_flat else "legacy",
+                            "course": course,
+                            "session": session_name,
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                            "stop_reason": "empty_room_skipped",
+                            "layout_degraded": layout_degraded,
+                            "speed_hint": 1.0,
+                            "effective_speed": 1.0,
+                            "lecture_captured_sec": 0.0,
+                            "capture_backend": "sparse_mp4",
+                            "visual_mode": "v3_sparse_mp4",
+                            "had_fallback": False,
+                            "fallback_reason": None,
+                            "visual_anomalies": [],
+                            "visual_blind_spots": [],
+                            "captured_frames": len(ppt_all_thumbs) + len(cam_all_thumbs),
+                            "media_timing": {
+                                "source_video_duration_s": round(source_video_duration_s, 3),
+                                "target_duration_s": round(target_duration_s, 3),
+                                "target_range": [0.0, round(target_duration_s, 3)],
+                                "source_audio_duration_s": 0.0,
+                                "audio_start_s": 0.0,
+                                "mp3_duration_s": 0.0,
+                                "playable_audio_range": [0.0, 0.0],
+                                "audio_samples_expected": 0,
+                                "audio_samples_received": 0,
+                                "is_clipped": False,
+                                "video_only_tail_verified": False,
+                            },
+                            "audio": empty_audio,
+                            "slides": [],
+                            "blackboard": [],
+                            "sheets": {"ppt_sheets": [], "bb_sheets": []},
+                            "events": [],
+                            "sync_points": [],
+                            "source_media": {
+                                "ppt": _entry_meta(ppt_entry),
+                                "teacher": _entry_meta(teacher_entry),
+                                "audio_source_role": "skipped",
+                                "videos_kept": False,
+                                "sparse_stats": {
+                                    "original_total_bytes": int(original_total_bytes),
+                                    "downloaded_bytes": int(wire_bytes),
+                                    "savings_ratio": savings_ratio,
+                                    "ppt_interval_s": float(ppt_interval_s),
+                                    "ppt_keyframes_fetched": len(ppt_all_thumbs),
+                                    "ppt_coarse_keyframes": len(ppt_all_thumbs),
+                                    "ppt_refined_keyframes": 0,
+                                    "http": http_stats.to_dict(),
+                                    "audio_stco_gaps": {"le_100": 0, "b_101_512": 0, "gt_512": 0, "total_gaps": 0},
+                                },
+                            },
+                        }
+                        verdict = evaluate_capture_status(manifest, artifact_dir)
+                        manifest["capture_status"] = verdict["capture_status"]
+                        manifest["audio_ok"] = verdict["audio_ok"]
+                        manifest["review_flags"] = verdict["review_flags"]
+                        manifest["exit_code"] = verdict["exit_code"]
+                        VersionedRunStore.atomic_write_json(manifest_path, manifest)
+                        attempt_record = {
+                            "run_id": actual_run_id,
+                            "session": session_name,
+                            "attempt_status": "recorded",
+                            "capture_status": verdict["capture_status"],
+                            "stop_reason": "empty_room_skipped",
+                            "audio_ok": verdict["audio_ok"],
+                            "review_flags": verdict["review_flags"],
+                            "exit_code": verdict["exit_code"],
+                            "visual_mode": "v3_sparse_mp4",
+                            "effective_speed": 1.0,
+                            "lecture_captured_sec": 0.0,
+                            "audio_sec": 0.0,
+                            "slides": 0,
+                            "blackboard": 0,
+                            "downloaded_bytes": int(wire_bytes),
+                            "savings_ratio": savings_ratio,
+                            "http": http_stats.to_dict(),
+                            "manifest_path": _relpath_str(manifest_path, s_dir),
+                        }
+                        VersionedRunStore.atomic_write_json(attempt_path, attempt_record)
+                        if not legacy_flat:
+                            manifest["promoted_to_current"] = VersionedRunStore.promote_run(
+                                s_dir, actual_run_id, verdict["capture_status"]
+                            )
+                        elapsed = time.monotonic() - t_start_wall
+                        print(
+                            f"\n=== Sparse Fetch Summary ({session_name} | run={actual_run_id} | {elapsed:.1f}s) ===",
+                            flush=True,
+                        )
+                        print(
+                            f"  EMPTY ROOM   : skipped at preflight "
+                            f"({wire_bytes / 1048576.0:.2f} MiB / {original_total_bytes / 1048576.0:.1f} MiB, "
+                            f"saved {savings_ratio * 100.0:.1f}%, status={verdict['capture_status']})",
+                            flush=True,
+                        )
+                        return manifest
+
+        # Step 3: Select primary speech audio track (skipped when --no-audio)
+        audio_entry: dict[str, Any] | None = None
+        audio_role = "skipped"
+        audio_stco_gaps = {"le_100": 0, "b_101_512": 0, "gt_512": 0, "total_gaps": 0}
+        if no_audio:
+            audio_stats: dict[str, Any] = {
+                "out_mp3_path": None,
+                "skipped": True,
+                "skip_reason": "no_audio_flag",
+                "audio_sec": 0.0,
+                "source_audio_duration_s": 0.0,
+                "audio_start_s": 0.0,
+                "expected_samples": 0,
+                "received_samples": 0,
+                "file_bytes": 0,
+                "sample_rate": 0,
+                "channels": 0,
+                "bitrate": str(audio_bitrate),
+                "source_role": "skipped",
+                "max_volume_db": -91.0,
+                "mean_volume_db": -91.0,
+                "max_rms": 0.0,
+                "silence_alert": False,
+                "silence_spans": [],
+                "dropped_sec": 0.0,
+                "writer_error": None,
+                "ffmpeg_returncode": None,
+                "drain_timeout": False,
+            }
+        else:
+            pref = (audio_source or "auto").strip().lower()
+            has_ppt_a = ppt_entry["audio"] is not None
+            has_tea_a = teacher_entry is not None and teacher_entry["audio"] is not None
+            if pref == "ppt" and has_ppt_a:
+                audio_entry, audio_role = ppt_entry, "ppt"
+            elif pref == "teacher" and has_tea_a and teacher_entry is not None:
+                audio_entry, audio_role = teacher_entry, "teacher"
+            elif has_ppt_a and not has_tea_a:
+                audio_entry, audio_role = ppt_entry, "ppt"
+            elif has_tea_a and not has_ppt_a and teacher_entry is not None:
+                audio_entry, audio_role = teacher_entry, "teacher"
+            elif not has_ppt_a and not has_tea_a:
+                raise SparseUnsupportedError("No supported AAC audio track found in streams")
+            else:
+                assert teacher_entry is not None
+                if cached_p_loud is not None:
+                    p_loud = cached_p_loud
+                else:
+                    p_loud = probe_sparse_audio_loudness(
+                        ppt_entry["url"],
+                        ppt_entry["audio"],
+                        ppt_entry["headers"],
+                        workers=min(2, workers),
+                        conn_pool=conn_pool,
+                        http_stats=http_stats,
+                    )
+                    wire_bytes += p_loud["wire_bytes"]
+                if cached_t_loud is not None:
+                    t_loud = cached_t_loud
+                else:
+                    t_loud = probe_sparse_audio_loudness(
+                        teacher_entry["url"],
+                        teacher_entry["audio"],
+                        teacher_entry["headers"],
+                        workers=min(2, workers),
+                        conn_pool=conn_pool,
+                        http_stats=http_stats,
+                    )
+                    wire_bytes += t_loud["wire_bytes"]
+                print(
+                    f"[SPARSE] Audio loudness probe: ppt={p_loud['mean_volume_db']}dB "
+                    f"teacher={t_loud['mean_volume_db']}dB",
+                    flush=True,
+                )
+                if _prefer_teacher_audio(ppt_entry["audio"], teacher_entry["audio"], p_loud, t_loud, target_duration_s):
+                    audio_entry, audio_role = teacher_entry, "teacher"
+                else:
+                    audio_entry, audio_role = ppt_entry, "ppt"
+
+            # Step 4: Pipeline 1.0x audio directly into ffmpeg stdin (no temp AAC disk file)
+            audio_stco_gaps = _compute_stco_gap_buckets(audio_entry["audio"]["chunks"])
+            print(
+                f"[INFO] [{session_name}] Sparse extracting audio from {audio_role} stream "
+                f"({audio_entry['audio']['total_bytes'] / 1048576.0:.2f} MiB raw AAC)...",
+                flush=True,
+            )
+            audio_stats, w_audio = extract_sparse_audio_to_mp3(
+                audio_entry["url"],
+                audio_entry["audio"],
+                audio_path,
+                headers=audio_entry["headers"],
+                bitrate=audio_bitrate,
+                workers=workers,
+                batch_size=500,
+                max_duration_s=0.0 if is_time_clip else effective_limit_s,
+                start_time_s=clip_start_s if is_time_clip else None,
+                end_time_s=clip_end_s if is_time_clip else None,
+                source_role=audio_role,
+                conn_pool=conn_pool,
+                http_stats=http_stats,
+            )
+            wire_bytes += w_audio
+
+        # Step 5: Two-pass low-budget adaptive PPT fetch with single 400x300 streaming decode + winners-only 1080p
         pv = ppt_entry["video"]
-        coarse_kfs = _select_periodic_keyframes(pv["keyframes"], ppt_interval_s, max_duration_s=effective_limit_s)
+        pool_ppt_kfs = pv["keyframes"]
+        if is_time_clip:
+            filtered_ppt = [
+                k for k in pool_ppt_kfs if (clip_start_s - 2.0) <= float(k["pts_s"]) <= (clip_end_s + 2.0)
+            ]
+            if not filtered_ppt and pool_ppt_kfs:
+                mid = (clip_start_s + clip_end_s) * 0.5
+                filtered_ppt = [min(pool_ppt_kfs, key=lambda k: abs(float(k["pts_s"]) - mid))]
+            pool_ppt_kfs = filtered_ppt
+
+        coarse_kfs = _select_periodic_keyframes(
+            pool_ppt_kfs, ppt_interval_s, max_duration_s=0.0 if is_time_clip else effective_limit_s
+        )
         print(
             f"[INFO] [{session_name}] Sparse fetching {len(coarse_kfs)}/{len(pv['keyframes'])} coarse PPT keyframes "
             f"({pv['width']}x{pv['height']}, interval={ppt_interval_s:g}s)...",
@@ -2016,28 +2774,46 @@ def ingest_sparse_streams(
         )
         coarse_spans = [(k["start"], k["end"]) for k in coarse_kfs]
         coarse_payloads, w_ppt = fetch_byte_ranges(
-            ppt_entry["url"], coarse_spans, headers=ppt_entry["headers"],
-            batch_size=20, workers=workers, label="ppt",
-            conn_pool=conn_pool, http_stats=http_stats,
+            ppt_entry["url"],
+            coarse_spans,
+            headers=ppt_entry["headers"],
+            batch_size=20,
+            workers=workers,
+            label="ppt",
+            stage="ppt_coarse",
+            conn_pool=conn_pool,
+            http_stats=http_stats,
         )
         wire_bytes += w_ppt
 
-        # Pass 1: decode in 16-frame batches keeping ONLY 400x300 thumbnails (immediately frees 1080p images!)
-        coarse_thumbs: list[Any] = []
-        for _, im in iter_decoded_annexb_keyframes(coarse_payloads, pv["avcc"], pv["width"], pv["height"], batch_size=16):
-            if trim_ppt_margins_flag:
-                im = im.crop(trim_ppt_margins((0, 0, im.width, im.height)))
-            coarse_thumbs.append(to_canonical_rgb(im).astype("uint8"))
+        crop_box = trim_ppt_margins((0, 0, pv["width"], pv["height"])) if trim_ppt_margins_flag else None
+
+        # Compare thumbnails first, then decode the retained frames at full size.
+        coarse_thumbs: list[Any] = [
+            np.asarray(im, dtype=np.uint8)
+            for _, im in iter_decoded_annexb_keyframes(
+                coarse_payloads,
+                pv["avcc"],
+                pv["width"],
+                pv["height"],
+                scale_size=(400, 300),
+                crop_box=crop_box,
+            )
+        ]
 
         # Pass 2: targeted secondary sampling within <= 10% byte budget (2 MiB floor for tiny test clips)
         max_refine_bytes = max(2 * 1024 * 1024, int(w_ppt * 0.10))
         refine_kfs, blind_spots = _plan_adaptive_refinement_kfs(
-            pv["keyframes"], coarse_kfs, coarse_thumbs,
-            max_refine_bytes=max_refine_bytes, max_duration_s=effective_limit_s,
+            pool_ppt_kfs,
+            coarse_kfs,
+            coarse_thumbs,
+            max_refine_bytes=max_refine_bytes,
+            max_duration_s=0.0 if is_time_clip else effective_limit_s,
         )
-        del coarse_thumbs
 
-        merged_pairs: list[tuple[dict[str, Any], bytes]] = list(zip(coarse_kfs, coarse_payloads))
+        merged_items: list[tuple[dict[str, Any], bytes, Any]] = [
+            (coarse_kfs[i], coarse_payloads[i], coarse_thumbs[i]) for i in range(len(coarse_kfs))
+        ]
         if refine_kfs:
             print(
                 f"[INFO] [{session_name}] Adaptive refinement: fetching {len(refine_kfs)} targeted keyframe(s) "
@@ -2046,33 +2822,81 @@ def ingest_sparse_streams(
             )
             ref_spans = [(k["start"], k["end"]) for k in refine_kfs]
             ref_payloads, w_ref = fetch_byte_ranges(
-                ppt_entry["url"], ref_spans, headers=ppt_entry["headers"],
-                batch_size=20, workers=workers, label="ppt_refine",
-                conn_pool=conn_pool, http_stats=http_stats,
+                ppt_entry["url"],
+                ref_spans,
+                headers=ppt_entry["headers"],
+                batch_size=20,
+                workers=workers,
+                label="ppt_refine",
+                stage="ppt_refine",
+                conn_pool=conn_pool,
+                http_stats=http_stats,
             )
             wire_bytes += w_ref
-            merged_pairs.extend(zip(refine_kfs, ref_payloads))
+            ref_thumbs = [
+                np.asarray(im, dtype=np.uint8)
+                for _, im in iter_decoded_annexb_keyframes(
+                    ref_payloads,
+                    pv["avcc"],
+                    pv["width"],
+                    pv["height"],
+                    scale_size=(400, 300),
+                    crop_box=crop_box,
+                )
+            ]
+            for i in range(len(refine_kfs)):
+                merged_items.append((refine_kfs[i], ref_payloads[i], ref_thumbs[i]))
+        del coarse_thumbs, coarse_payloads
 
         # Deduplicate by sample_idx and sort strictly by true display pts_s
-        dedup_map: dict[int, tuple[dict[str, Any], bytes]] = {}
-        for kf, pay in merged_pairs:
-            dedup_map[int(kf["sample_idx"])] = (kf, pay)
-        ordered_pairs = sorted(dedup_map.values(), key=lambda x: (float(x[0]["pts_s"]), int(x[0]["sample_idx"])))
-        ordered_kfs = [x[0] for x in ordered_pairs]
-        ordered_payloads = [x[1] for x in ordered_pairs]
-        del merged_pairs, dedup_map, coarse_payloads
+        dedup_map: dict[int, tuple[dict[str, Any], bytes, Any]] = {}
+        for kf, pay, th in merged_items:
+            dedup_map[int(kf["sample_idx"])] = (kf, pay, th)
+        ordered_items = sorted(dedup_map.values(), key=lambda x: (float(x[0]["pts_s"]), int(x[0]["sample_idx"])))
+        ordered_kfs = [x[0] for x in ordered_items]
+        ordered_payloads = [x[1] for x in ordered_items]
+        ordered_thumbs = [x[2] for x in ordered_items]
+        del merged_items, dedup_map, ordered_items
 
-        # Pass 3: stream merged frames in batches of 16 into SlideDeduplicator (frees each batch immediately!)
-        dedup = SlideDeduplicator(out_dir=slides_dir, ink_debounce_frames=1)
+        # Pass 3: run SlideDeduplicator(defer_save=True) on 400x300 thumbs -> decode ONLY winners at 1080p!
+        dedup = SlideDeduplicator(out_dir=slides_dir, ink_debounce_frames=1, defer_save=True)
         ppt_flip_times: list[float] = []
-        for idx_f, frame in iter_decoded_annexb_keyframes(ordered_payloads, pv["avcc"], pv["width"], pv["height"], batch_size=16):
+        for idx_f, thumb_u8 in enumerate(ordered_thumbs):
             ts = float(ordered_kfs[idx_f]["pts_s"])
-            if trim_ppt_margins_flag:
-                frame = frame.crop(trim_ppt_margins((0, 0, frame.width, frame.height)))
-            ev = dedup.process_frame(frame, lecture_ts=ts)
+            ev = dedup.process_frame(thumb_u8, lecture_ts=ts, frame_id=idx_f)
             if ev == "flip":
                 ppt_flip_times.append(ts)
         slide_records = dedup.finalize()
+        del ordered_thumbs
+
+        win_payload_idxs = sorted(set(dedup.winning_frame_ids.values()))
+        slides_by_payload: dict[int, list[int]] = {}
+        for s_idx, p_idx in dedup.winning_frame_ids.items():
+            slides_by_payload.setdefault(p_idx, []).append(s_idx)
+
+        if win_payload_idxs:
+            win_samples = [ordered_payloads[i] for i in win_payload_idxs]
+
+            def _save_png(task: tuple[Any, Path]) -> None:
+                im_obj, out_p = task
+                im_obj.save(out_p, format="PNG", compress_level=6)
+
+            with ThreadPoolExecutor(max_workers=4) as save_pool:
+                save_futs = []
+                for pos_w, frame in iter_decoded_annexb_keyframes(
+                    win_samples,
+                    pv["avcc"],
+                    pv["width"],
+                    pv["height"],
+                    scale_size=None,
+                    crop_box=crop_box,
+                ):
+                    orig_p_idx = win_payload_idxs[pos_w]
+                    for s_idx in slides_by_payload.get(orig_p_idx, ()):
+                        save_futs.append(save_pool.submit(_save_png, (frame, slides_dir / f"slide_{s_idx:02d}.png")))
+                for fut in save_futs:
+                    fut.result()
+
         captured_frames = len(ordered_kfs)
         del ordered_payloads
 
@@ -2081,8 +2905,13 @@ def ingest_sparse_streams(
         bb_entry = teacher_entry if teacher_entry is not None else (ppt_entry if single_primary_role != "direct_ppt" else None)
         if not no_blackboard and bb_entry is not None:
             tv = bb_entry["video"]
+            pool_bb_kfs = tv["keyframes"]
+            if is_time_clip:
+                pool_bb_kfs = [
+                    k for k in pool_bb_kfs if (clip_start_s - 8.0) <= float(k["pts_s"]) <= (clip_end_s + 2.0)
+                ]
             bb_kfs = _select_blackboard_keyframes(
-                tv["keyframes"], ppt_flip_times, max_frames=max_bb_frames, max_duration_s=effective_limit_s
+                pool_bb_kfs, ppt_flip_times, max_frames=max_bb_frames, max_duration_s=0.0 if is_time_clip else effective_limit_s
             )
             if bb_kfs:
                 print(
@@ -2092,15 +2921,21 @@ def ingest_sparse_streams(
                 )
                 bb_spans = [(k["start"], k["end"]) for k in bb_kfs]
                 bb_payloads, w_bb = fetch_byte_ranges(
-                    bb_entry["url"], bb_spans, headers=bb_entry["headers"],
-                    batch_size=15, workers=workers, label="blackboard",
-                    conn_pool=conn_pool, http_stats=http_stats,
+                    bb_entry["url"],
+                    bb_spans,
+                    headers=bb_entry["headers"],
+                    batch_size=15,
+                    workers=workers,
+                    label="blackboard",
+                    stage="blackboard",
+                    conn_pool=conn_pool,
+                    http_stats=http_stats,
                 )
                 wire_bytes += w_bb
                 tracker = BlackboardTracker(out_dir=bb_dir)
                 flip_idx = 0
                 sorted_flips = sorted(ppt_flip_times)
-                for idx_b, frame in iter_decoded_annexb_keyframes(bb_payloads, tv["avcc"], tv["width"], tv["height"], batch_size=16):
+                for idx_b, frame in iter_decoded_annexb_keyframes(bb_payloads, tv["avcc"], tv["width"], tv["height"]):
                     ts = float(bb_kfs[idx_b]["pts_s"])
                     while flip_idx < len(sorted_flips) and ts >= sorted_flips[flip_idx]:
                         tracker.flush_on_slide_flip()
@@ -2123,26 +2958,18 @@ def ingest_sparse_streams(
             bb_dicts.append(d)
 
         mp3_dur_s = float(audio_stats.get("audio_sec") or 0.0)
-        audio_start_s = float(audio_entry["audio"].get("start_offset_s") or 0.0)
+        audio_start_s = float(audio_entry["audio"].get("start_offset_s") or 0.0) if audio_entry is not None else 0.0
         lecture_captured_sec = round(target_duration_s or mp3_dur_s, 2)
-        stop_reason = "max_lecture_minutes_reached" if effective_limit_s > 0.0 else "video_ended"
+        if is_time_clip:
+            stop_reason = "time_range_clip"
+        elif effective_limit_s > 0.0:
+            stop_reason = "max_lecture_minutes_reached"
+        else:
+            stop_reason = "video_ended"
         savings_ratio = round(max(0.0, 1.0 - (wire_bytes / float(max(1, original_total_bytes)))), 4)
 
-        def _entry_meta(e: dict[str, Any] | None) -> dict[str, Any] | None:
-            if e is None:
-                return None
-            return {
-                "width": e["video"]["width"],
-                "height": e["video"]["height"],
-                "video_codec": e["video"]["codec"],
-                "audio_codec": e["audio"]["codec"] if e["audio"] else None,
-                "duration_s": e["duration_s"],
-                "start_offset_s": e["video"].get("start_offset_s", 0.0),
-                "file_bytes": e["total_bytes"],
-            }
-
-        manifest: dict[str, Any] = {
-            "schema_version": "3.2.0",
+        manifest = {
+            "schema_version": "3.3.0",
             "run_id": actual_run_id if not legacy_flat else "legacy",
             "course": course,
             "session": session_name,
@@ -2162,25 +2989,33 @@ def ingest_sparse_streams(
             "media_timing": {
                 "source_video_duration_s": round(source_video_duration_s, 3),
                 "target_duration_s": round(target_duration_s, 3),
-                "target_range": [0.0, round(target_duration_s, 3)],
-                "source_audio_duration_s": round(float(audio_entry["audio"].get("duration_s") or 0.0), 3),
+                "target_range": [round(clip_start_s, 3), round(clip_end_s, 3)] if is_time_clip else [0.0, round(target_duration_s, 3)],
+                "source_audio_duration_s": round(float(audio_entry["audio"].get("duration_s") or 0.0), 3) if audio_entry is not None else 0.0,
                 "audio_start_s": round(audio_start_s, 3),
                 "mp3_duration_s": round(mp3_dur_s, 3),
-                "playable_audio_range": [round(audio_start_s, 3), round(audio_start_s + mp3_dur_s, 3)],
+                "playable_audio_range": (
+                    [round(clip_start_s, 3), round(clip_start_s + mp3_dur_s, 3)]
+                    if (is_time_clip and not no_audio)
+                    else [round(audio_start_s, 3), round(audio_start_s + mp3_dur_s, 3)]
+                ),
                 "audio_samples_expected": int(audio_stats.get("expected_samples") or 0),
                 "audio_samples_received": int(audio_stats.get("received_samples") or 0),
-                "is_clipped": bool(effective_limit_s > 0.0),
-                "video_only_tail_verified": bool(target_duration_s > 0.0 and mp3_dur_s >= target_duration_s - 1.0),
+                "is_clipped": bool(is_time_clip or effective_limit_s > 0.0),
+                "video_only_tail_verified": bool((not is_time_clip) and target_duration_s > 0.0 and mp3_dur_s >= target_duration_s - 1.0),
             },
             "audio": audio_stats,
             "slides": slide_dicts,
             "blackboard": bb_dicts,
             "events": [],
-            "sync_points": _build_exact_sync_points(
-                mp3_dur_s,
-                course_duration_s=target_duration_s,
-                audio_start_s=audio_start_s,
-                step_s=10.0,
+            "sync_points": (
+                []
+                if no_audio
+                else _build_exact_sync_points(
+                    mp3_dur_s,
+                    course_duration_s=target_duration_s,
+                    audio_start_s=clip_start_s if is_time_clip else audio_start_s,
+                    step_s=10.0,
+                )
             ),
             "source_media": {
                 "ppt": _entry_meta(ppt_entry),
@@ -2196,6 +3031,7 @@ def ingest_sparse_streams(
                     "ppt_coarse_keyframes": len(coarse_kfs),
                     "ppt_refined_keyframes": len(refine_kfs),
                     "http": http_stats.to_dict(),
+                    "audio_stco_gaps": audio_stco_gaps,
                 },
             },
         }
@@ -2231,10 +3067,13 @@ def ingest_sparse_streams(
         }
         VersionedRunStore.atomic_write_json(attempt_path, attempt_record)
 
-        if not legacy_flat:
+        # NEVER overwrite current.json for a partial time-range rescue clip!
+        if not legacy_flat and not is_time_clip:
             manifest["promoted_to_current"] = VersionedRunStore.promote_run(
                 s_dir, actual_run_id, verdict["capture_status"]
             )
+        else:
+            manifest["promoted_to_current"] = False
 
         elapsed = time.monotonic() - t_start_wall
         print(f"\n=== Sparse Fetch Summary ({session_name} | run={actual_run_id} | {elapsed:.1f}s) ===")
@@ -2247,10 +3086,13 @@ def ingest_sparse_streams(
             f"  Status       : {verdict['capture_status']} "
             f"(stop={stop_reason}, audio_ok={verdict['audio_ok']}, exit={verdict['exit_code']})"
         )
-        print(
-            f"  Audio MP3    : {audio_path} ({audio_stats.get('file_bytes', 0) / 1048576.0:.2f} MiB, "
-            f"{mp3_dur_s:.1f}s / {target_duration_s:.1f}s, src={audio_role}, max_rms={audio_stats.get('max_rms', 0):.0f})"
-        )
+        if no_audio:
+            print("  Audio MP3    : (skipped via --no-audio)")
+        else:
+            print(
+                f"  Audio MP3    : {audio_path} ({audio_stats.get('file_bytes', 0) / 1048576.0:.2f} MiB, "
+                f"{mp3_dur_s:.1f}s / {target_duration_s:.1f}s, src={audio_role}, max_rms={audio_stats.get('max_rms', 0):.0f})"
+            )
         print(
             f"  Slides saved : {len(slide_dicts)} (coarse={len(coarse_kfs)}, refined={len(refine_kfs)}) "
             f"-> {len(sheets['ppt_sheets'])} PPT sheet(s)"

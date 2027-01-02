@@ -15,7 +15,7 @@ pen strokes never spam duplicate slides.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -154,13 +154,22 @@ def to_canonical_rgb(img: Image.Image) -> np.ndarray:
     return np.asarray(img, dtype=np.float32)
 
 
+def _rgb_max_min(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Fast contiguous 3-channel RGB max/min avoiding slow ufunc.reduce on axis=2."""
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    return mx, mn
+
+
 def classify_video_source(img: Image.Image, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     """Classify a video crop into direct_ppt / whiteboard_camera / dark_chalkboard / classroom_camera."""
     crop = img.convert("RGB").resize((160, 120), Image.Resampling.BILINEAR)
     arr = np.asarray(crop, dtype=np.float32)
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    chroma = arr.max(axis=2) - arr.min(axis=2)
+    mx, mn = _rgb_max_min(arr)
+    chroma = mx - mn
 
     bright_ratio = float((luma > 165.0).mean())
     very_bright_ratio = float((luma > 225.0).mean())
@@ -241,10 +250,13 @@ def compute_slide_metrics(
 
     diff = np.abs(a - b)
     mad = float(diff.mean())
-    changed_px_t35 = int((diff.max(axis=2) > 35.0).sum())
+    diff_max = np.maximum(np.maximum(diff[:, :, 0], diff[:, :, 1]), diff[:, :, 2])
+    changed_px_t35 = int((diff_max > 35.0).sum())
 
-    sat_a = a.max(axis=2) - a.min(axis=2)
-    sat_b = b.max(axis=2) - b.min(axis=2)
+    max_a, min_a = _rgb_max_min(a)
+    max_b, min_b = _rgb_max_min(b)
+    sat_a = max_a - min_a
+    sat_b = max_b - min_b
     chroma_px_t40 = int((np.abs(sat_a - sat_b) > 40.0).sum())
 
     # Grayscale non-overlapping block SSIM
@@ -317,17 +329,19 @@ def is_desktop_or_editor_chrome(arr: np.ndarray, *, has_pillarbox_baseline: bool
     if not has_pillarbox_baseline:
         return False
     f = np.asarray(arr, dtype=np.float32)
-    luma = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
-    sat = f.max(axis=2) - f.min(axis=2)
-    left_luma = float(luma[:, :35].mean())
-    right_luma = float(luma[:, -35:].mean())
+    left_s = f[:, :35, :]
+    right_s = f[:, -35:, :]
+    left_luma = float((0.299 * left_s[:, :, 0] + 0.587 * left_s[:, :, 1] + 0.114 * left_s[:, :, 2]).mean())
+    right_luma = float((0.299 * right_s[:, :, 0] + 0.587 * right_s[:, :, 1] + 0.114 * right_s[:, :, 2]).mean())
     if left_luma <= 70.0 and right_luma <= 70.0:
         return False
-    bot_strip_luma = luma[289:, :]
+    bot_f = f[289:, :, :]
+    bot_strip_luma = 0.299 * bot_f[:, :, 0] + 0.587 * bot_f[:, :, 1] + 0.114 * bot_f[:, :, 2]
     bot_side_luma = float(np.concatenate([bot_strip_luma[:, :35], bot_strip_luma[:, -35:]], axis=1).mean())
-    bot_mid_luma = float(luma[289:, 40:360].mean())
+    bot_mid_luma = float(bot_strip_luma[:, 40:360].mean())
     bot_std = float(bot_strip_luma.std())
-    bot_sat = float(sat[289:, :].mean())
+    bot_mx, bot_mn = _rgb_max_min(bot_f)
+    bot_sat = float((bot_mx - bot_mn).mean())
     return bool(bot_side_luma >= 45.0 and 30.0 <= bot_mid_luma <= 145.0 and bot_std < 28.0 and bot_sat < 35.0)
 
 
@@ -335,7 +349,8 @@ def analyze_frame_diff(base_arr: np.ndarray, cand_arr: np.ndarray) -> dict[str, 
     """Classify local changes between `base_arr` and `cand_arr` as UI overlay vs genuine pen ink."""
     base_f = np.asarray(base_arr, dtype=np.float32)
     cand_f = np.asarray(cand_arr, dtype=np.float32)
-    diff_max = np.abs(cand_f - base_f).max(axis=2)
+    diff = np.abs(cand_f - base_f)
+    diff_max = np.maximum(np.maximum(diff[:, :, 0], diff[:, :, 1]), diff[:, :, 2])
     changed = diff_max > 25.0
     changed_px = int(changed.sum())
     h, w = changed.shape
@@ -380,8 +395,10 @@ def analyze_frame_diff(base_arr: np.ndarray, cand_arr: np.ndarray) -> dict[str, 
     mask_px = int(mask.sum())
 
     # Vivid pen/highlighter ink check (high chroma AND strong chroma gain)
-    sat_base = base_f.max(axis=2) - base_f.min(axis=2)
-    sat_cand = cand_f.max(axis=2) - cand_f.min(axis=2)
+    b_mx, b_mn = _rgb_max_min(base_f)
+    c_mx, c_mn = _rgb_max_min(cand_f)
+    sat_base = b_mx - b_mn
+    sat_cand = c_mx - c_mn
     vivid_mask = mask & (sat_cand >= 65.0) & ((sat_cand - sat_base) >= 40.0)
     vivid_ink_px = int(vivid_mask.sum())
     vivid_ratio = vivid_ink_px / float(max(1, mask_px))
@@ -485,18 +502,23 @@ class SlideDeduplicator:
         self,
         out_dir: str | os.PathLike[str],
         ink_debounce_frames: int = 2,
+        defer_save: bool = False,
     ):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.ink_debounce_frames = ink_debounce_frames
+        self.defer_save = bool(defer_save)
 
         self.records: list[SlideRecord] = []
+        self.winning_frame_ids: dict[int, int] = {}
         self._cur_index = 0
         self._cur_base_arr: np.ndarray | None = None
         self._cur_clean_arr: np.ndarray | None = None
         self._cur_clean_img: Image.Image | None = None
+        self._cur_clean_id: int | None = None
         self._cur_latest_arr: np.ndarray | None = None
         self._cur_latest_img: Image.Image | None = None
+        self._cur_latest_id: int | None = None
         self._cur_t_start = 0.0
         self._cur_t_end = 0.0
         self._cur_has_ann = False
@@ -506,31 +528,42 @@ class SlideDeduplicator:
         self._pending_ink_count = 0
         self._pending_ink_img: Image.Image | None = None
         self._pending_ink_arr: np.ndarray | None = None
+        self._pending_ink_id: int | None = None
         self._pending_ink_metrics: dict[str, float] | None = None
         self._pillarbox_slides_seen = 0
-        self._pending_chrome_frames: list[tuple[Image.Image, float]] = []
+        self._pending_chrome_frames: list[tuple[Image.Image | np.ndarray, float, int | None]] = []
         self._bypass_chrome_filter = False
 
     def _promote_pending_ink(self) -> None:
-        if self._pending_ink_img is not None and self._pending_ink_arr is not None:
+        if (self._pending_ink_img is not None or self.defer_save) and self._pending_ink_arr is not None:
             self._cur_latest_img = self._pending_ink_img
             self._cur_latest_arr = self._pending_ink_arr
+            self._cur_latest_id = self._pending_ink_id
             self._cur_has_ann = True
             self._cur_last_metrics = self._pending_ink_metrics
         self._pending_ink_count = 0
         self._pending_ink_img = None
         self._pending_ink_arr = None
+        self._pending_ink_id = None
         self._pending_ink_metrics = None
 
     def _flush_current(self) -> SlideRecord | None:
         self._promote_pending_ink()
-        chosen_img = self._cur_latest_img if self._cur_has_ann else (self._cur_clean_img or self._cur_latest_img)
-        if chosen_img is None:
+        if self._cur_base_arr is None and self._cur_clean_img is None and self._cur_latest_img is None:
             return None
+        chosen_img = self._cur_latest_img if self._cur_has_ann else (self._cur_clean_img or self._cur_latest_img)
+        if not self.defer_save and chosen_img is None:
+            return None
+        chosen_id = self._cur_latest_id if self._cur_has_ann else (
+            self._cur_clean_id if self._cur_clean_id is not None else self._cur_latest_id
+        )
         self._cur_index += 1
         fname = f"slide_{self._cur_index:02d}.png"
         fpath = self.out_dir / fname
-        chosen_img.save(fpath, format="PNG")
+        if not self.defer_save and chosen_img is not None:
+            chosen_img.save(fpath, format="PNG")
+        if chosen_id is not None:
+            self.winning_frame_ids[self._cur_index] = chosen_id
         rec = SlideRecord(
             index=self._cur_index,
             path=str(fpath),
@@ -547,12 +580,21 @@ class SlideDeduplicator:
         self.records.append(rec)
         return rec
 
-    def _reset_cluster(self, slide_img: Image.Image, arr: np.ndarray, lecture_ts: float, metrics: dict[str, float] | None = None) -> None:
+    def _reset_cluster(
+        self,
+        slide_img: Image.Image | np.ndarray,
+        arr: np.ndarray,
+        lecture_ts: float,
+        metrics: dict[str, float] | None = None,
+        frame_id: int | None = None,
+    ) -> None:
         self._cur_base_arr = arr
         self._cur_clean_arr = arr
-        self._cur_clean_img = slide_img.copy()
+        self._cur_clean_img = None if self.defer_save else slide_img.copy()  # type: ignore[union-attr]
+        self._cur_clean_id = frame_id
         self._cur_latest_arr = arr
-        self._cur_latest_img = slide_img.copy()
+        self._cur_latest_img = self._cur_clean_img
+        self._cur_latest_id = frame_id
         self._cur_t_start = lecture_ts
         self._cur_t_end = lecture_ts
         self._cur_has_ann = False
@@ -562,11 +604,21 @@ class SlideDeduplicator:
         self._pending_ink_count = 0
         self._pending_ink_img = None
         self._pending_ink_arr = None
+        self._pending_ink_id = None
         self._pending_ink_metrics = None
 
-    def process_frame(self, slide_img: Image.Image, lecture_ts: float) -> str:
-        """Ingest one full-res PPT crop. Returns event: 'init'|'flip'|'ink_update'|'ink_pending'|'overlay_ignored'|'black_ignored'|'same'."""
-        arr = to_canonical_rgb(slide_img)
+    def process_frame(
+        self,
+        slide_img: Image.Image | np.ndarray,
+        lecture_ts: float,
+        *,
+        frame_id: int | None = None,
+    ) -> str:
+        """Ingest one PPT crop (or canonical 400x300 ndarray). Returns event string."""
+        if isinstance(slide_img, np.ndarray) and slide_img.shape == (CANONICAL_H, CANONICAL_W, 3):
+            arr = slide_img.astype(np.float32, copy=False)
+        else:
+            arr = to_canonical_rgb(slide_img)  # type: ignore[arg-type]
         if is_black_transition_frame(arr):
             if self._cur_latest_arr is not None:
                 self._cur_t_end = max(self._cur_t_end, lecture_ts)
@@ -577,7 +629,8 @@ class SlideDeduplicator:
             and self._pillarbox_slides_seen >= 2
             and is_desktop_or_editor_chrome(arr, has_pillarbox_baseline=True)
         ):
-            self._pending_chrome_frames.append((slide_img.copy(), lecture_ts))
+            cached_payload: Image.Image | np.ndarray = arr if self.defer_save else slide_img.copy()  # type: ignore[union-attr]
+            self._pending_chrome_frames.append((cached_payload, lecture_ts, frame_id))
             if len(self._pending_chrome_frames) <= 4:
                 return "ui_chrome_ignored"
             buffered = self._pending_chrome_frames
@@ -585,8 +638,8 @@ class SlideDeduplicator:
             self._bypass_chrome_filter = True
             last_ev = "same"
             try:
-                for b_img, b_ts in buffered:
-                    last_ev = self.process_frame(b_img, b_ts)
+                for b_img, b_ts, b_fid in buffered:
+                    last_ev = self.process_frame(b_img, b_ts, frame_id=b_fid)
             finally:
                 self._bypass_chrome_filter = False
             return last_ev
@@ -595,7 +648,7 @@ class SlideDeduplicator:
             self._pending_chrome_frames.clear()
 
         if self._cur_latest_arr is None or self._cur_base_arr is None:
-            self._reset_cluster(slide_img, arr, lecture_ts)
+            self._reset_cluster(slide_img, arr, lecture_ts, frame_id=frame_id)
             return "init"
 
         # Compare against clean/latest state; check flip against cluster base to avoid oscillation
@@ -607,10 +660,8 @@ class SlideDeduplicator:
             metrics_base = compute_slide_metrics(self._cur_base_arr, arr)
             base_verdict = classify_pair(metrics_base)
             if base_verdict == "flip":
-                # Before flipping, check if a huge UI dialog simply covers the current slide?
-                # Wait: real PPT flips have widespread content change; only ignore near-black/empty
                 self._flush_current()
-                self._reset_cluster(slide_img, arr, lecture_ts, metrics=metrics_latest)
+                self._reset_cluster(slide_img, arr, lecture_ts, metrics=metrics_latest, frame_id=frame_id)
                 return "flip"
             verdict = base_verdict
             metrics_latest = metrics_base
@@ -626,14 +677,16 @@ class SlideDeduplicator:
                 self._pending_ink_count = 0
                 self._pending_ink_img = None
                 self._pending_ink_arr = None
+                self._pending_ink_id = None
                 self._pending_ink_metrics = None
                 return "overlay_ignored"
 
             if diff_info["is_genuine_pen_ink"]:
                 # Keep pending candidate so 1-frame final annotations before a flip are never dropped
                 self._pending_ink_count += 1
-                self._pending_ink_img = slide_img.copy()
+                self._pending_ink_img = None if self.defer_save else slide_img.copy()  # type: ignore[union-attr]
                 self._pending_ink_arr = arr
+                self._pending_ink_id = frame_id
                 self._pending_ink_metrics = metrics_latest
                 if self._pending_ink_count >= self.ink_debounce_frames:
                     self._promote_pending_ink()
@@ -651,23 +704,28 @@ class SlideDeduplicator:
                 self._pending_ink_count = 0
                 self._pending_ink_img = None
                 self._pending_ink_arr = None
+                self._pending_ink_id = None
                 self._pending_ink_metrics = None
                 return "overlay_ignored"
             if not self._cur_has_ann:
-                self._cur_clean_img = slide_img.copy()
+                self._cur_clean_img = None if self.defer_save else slide_img.copy()  # type: ignore[union-attr]
                 self._cur_clean_arr = arr
+                self._cur_clean_id = frame_id
                 self._cur_latest_img = self._cur_clean_img
                 self._cur_latest_arr = arr
+                self._cur_latest_id = frame_id
                 self._cur_last_metrics = metrics_latest
             self._pending_ink_count = 0
             self._pending_ink_img = None
             self._pending_ink_arr = None
+            self._pending_ink_id = None
             self._pending_ink_metrics = None
             return "same"
 
         self._pending_ink_count = 0
         self._pending_ink_img = None
         self._pending_ink_arr = None
+        self._pending_ink_id = None
         self._pending_ink_metrics = None
         return "same"
 
@@ -675,10 +733,13 @@ class SlideDeduplicator:
         self._flush_current()
         self._cur_clean_img = None
         self._cur_clean_arr = None
+        self._cur_clean_id = None
         self._cur_latest_img = None
         self._cur_latest_arr = None
+        self._cur_latest_id = None
         self._cur_base_arr = None
         self._pending_ink_img = None
         self._pending_ink_arr = None
+        self._pending_ink_id = None
         self._pending_chrome_frames.clear()
         return self.records

@@ -14,13 +14,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from core.audit import probe_audio_deep, resolve_session_relpath, select_representative_slides
+from core.audit import probe_audio_deep, select_representative_slides
 from core.timeline import audio_to_lecture, build_timeline, load_session_manifest
 
 STRONG_CLAIM_TERMS = (
@@ -37,9 +36,53 @@ STRONG_CLAIM_TERMS = (
     "考试日期",
     "跳过第",
 )
+PERSONAL_STRONG_CLAIM_TERMS = (
+    "必考",
+    "一定会考",
+    "一定考",
+    "确定考",
+    "绝对不考",
+    "考场直接判 0 分",
+    "判 0 分",
+    "判零分",
+    "记 0 分",
+    "分值",
+)
 CONDITIONAL_QUALIFIERS = ("若", "如果", "假设", "通常", "一般", "预计", "暂定", "不作主体", "少考", "待确认", "待核")
+PERSONAL_QUALIFIERS = CONDITIONAL_QUALIFIERS + ("老师称", "老师说", "据旧笔记", "据音频", "可能", "建议")
 REQUIRED_EVIDENCE_FIELDS = ("id", "session", "capture_id", "kind", "claim", "verification", "anchors")
 VALID_VERIFICATIONS = frozenset({"verified", "needs_listen", "downgraded", "unverified", "conflict", "supplemental"})
+VALID_PROFILES = frozenset({"strict", "personal"})
+SPOILER_TRIGGERS = ("先画", "先做", "先算", "自测", "例题")
+
+_DETAILS_BLOCK_RE = re.compile(r"<details\b[^>]*>.*?</details>", flags=re.IGNORECASE | re.DOTALL)
+_QUOTED_SPAN_RE = re.compile(r"“[^”]*”|「[^」]*」|`[^`]*`|\"[^\"]*\"")
+_EXPOSED_ANSWER_RE = re.compile(
+    r"(?:【自测答案】|【参考答案】|【答案】|\*\*参考答案\*\*|\*\*自测答案\*\*|\*\*答案\*\*\s*[：:])"
+)
+_BLOAT_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s+|\d+\.\s*\*\*).*(?:待核|补图清单|待补图|待复核|待确认|存疑|缺失清单)"
+)
+_BLOAT_BODY_RE = re.compile(
+    r"(?:本节(?:无明确|未提及|未出现|无口头)|无音频考试信号|不升级为|模糊待核|待核实|需补图|"
+    r"翻页笔|电话插曲|前课遗留|签到码|投屏码|mean_volume|已完整听到)"
+)
+_SOURCE_ANCHOR_RE = re.compile(r"\[S\d{2}\b|@\d{1,2}:\d{2}|\]\([^)]+\)")
+
+
+def _strip_details_blocks(md: str) -> str:
+    """Remove complete `<details>...</details>` blocks so folded content incurs zero body penalty."""
+    return _DETAILS_BLOCK_RE.sub("", md)
+
+
+def _strip_quoted_spans(line: str) -> str:
+    """Remove Chinese/ASCII/code quoted spans before checking strong-claim assertions."""
+    return _QUOTED_SPAN_RE.sub("", line)
+
+
+def _has_token_id(line: str, token: str) -> bool:
+    """Match an evidence ID using identifier boundaries so `E1` never matches `E10`."""
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])", line) is not None
 
 
 def compute_source_fingerprint(session_dir: Path, manifest_path: Path, manifest: dict[str, Any]) -> str:
@@ -176,7 +219,7 @@ def _iter_markdown_files(target_dir: Path) -> list[Path]:
 
 
 def _is_quoted_or_negated_meta(line: str, term: str) -> bool:
-    """Allow explicit meta-discussion like '不写“必考”' or '降级为待核' or '待复听确认'."""
+    """Allow explicit meta-discussion like '不写“必考”', '未提及“必考/不考”', or '降级为待核'."""
     meta_markers = (
         "旧稿",
         "原速查卡",
@@ -192,6 +235,20 @@ def _is_quoted_or_negated_meta(line: str, term: str) -> bool:
         "待核",
         "待确认",
         "未验证",
+        "无明确",
+        "未提及",
+        "未出现",
+        "未说",
+        "未称",
+        "不升级",
+        "无法获取",
+        "无法还原",
+        "无音频考试信号",
+        "未见",
+        "并未",
+        "没有明确",
+        "无口头",
+        "无考试",
         "不是“必考”",
         "并非“必考”",
         "不代表“不考”",
@@ -200,10 +257,12 @@ def _is_quoted_or_negated_meta(line: str, term: str) -> bool:
         "不等于",
         "→",
     )
-    if any(mm in line for mm in meta_markers):
+    plain = line.replace("**", "").replace("__", "")
+    if any(mm in plain for mm in meta_markers):
         return True
-    # Ignore code-quoted literal comparisons like `必考`
-    if f"`{term}`" in line or f"“{term}”" in line or f"「{term}」" in line:
+    # If the term only appeared inside quoted spans (including slash-grouped quotes like “必考/常考”), treat as meta.
+    unquoted = _strip_quoted_spans(plain)
+    if term not in unquoted:
         return True
     return False
 
@@ -247,19 +306,30 @@ def check_notes(
     target_dir: Path,
     *,
     source_root: Path | None = None,
+    profile: str = "strict",
 ) -> dict[str, Any]:
-    """Validate pilot notes, evidence JSONL, read plans, links, claims, and active-recall layout."""
+    """Validate notes, links, active-recall folds, claims, and (in personal mode) uncertainty bloat."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported profile '{profile}'; expected one of {sorted(VALID_PROFILES)}")
+
     t_dir = Path(target_dir).resolve()
     if not t_dir.is_dir():
         raise FileNotFoundError(f"Target directory not found: {t_dir}")
-    # Allowed roots for relative links include target_dir and optional source_root (e.g. sessions/)
+    # Allowed roots for relative links include target_dir and optional/auto-discovered sessions/
     allowed_roots = [t_dir]
     if source_root is not None:
         allowed_roots.append(Path(source_root).resolve())
-    elif (t_dir.parent / "sessions").is_dir():
-        allowed_roots.append((t_dir.parent / "sessions").resolve())
+    else:
+        for cand in (t_dir.parent / "sessions", t_dir.parent.parent / "sessions", Path(__file__).resolve().parent.parent / "sessions"):
+            if cand.is_dir():
+                resolved_cand = cand.resolve()
+                if resolved_cand not in allowed_roots:
+                    allowed_roots.append(resolved_cand)
 
     ev_by_id, errors = _load_all_evidence(t_dir)
+    if profile == "personal":
+        # Personal study notes do not require hand-built evidence.jsonl files.
+        errors = [e for e in errors if not str(e.get("rule", "")).startswith("evidence_")]
     warnings: list[dict[str, Any]] = []
     stats = {
         "evidence_records": len(ev_by_id),
@@ -272,6 +342,11 @@ def check_notes(
         "unbacked_strong_claims": 0,
         "stale_fingerprints": 0,
         "active_recall_blocks": 0,
+        "unclosed_details": 0,
+        "exposed_answer_blocks": 0,
+        "unanchored_strong_claims": 0,
+        "uncertainty_bloat_headings": 0,
+        "uncertainty_bloat_lines": 0,
     }
 
     # 1. Validate read_plan.json coverage & anchors
@@ -282,18 +357,19 @@ def check_notes(
         key = f"{rp.get('course', '')}/{rp.get('session', '')}"
         session_meta_map[key] = rp
         session_meta_map[str(rp.get("session") or "")] = rp
-        for win in rp.get("windows") or []:
-            st = str(win.get("status") or "planned")
-            if st not in ("read", "skipped_verified_silent"):
-                stats["unread_windows"] += 1
-                errors.append(
-                    {
-                        "rule": "read_plan_unread_window",
-                        "file": str(rp_path),
-                        "window": win.get("id"),
-                        "message": f"window {win.get('id')} has status '{st}' (not read or verified silent)",
-                    }
-                )
+        if profile == "strict":
+            for win in rp.get("windows") or []:
+                st = str(win.get("status") or "planned")
+                if st not in ("read", "skipped_verified_silent"):
+                    stats["unread_windows"] += 1
+                    errors.append(
+                        {
+                            "rule": "read_plan_unread_window",
+                            "file": str(rp_path),
+                            "window": win.get("id"),
+                            "message": f"window {win.get('id')} has status '{st}' (not read or verified silent)",
+                        }
+                    )
 
     # 2. Check evidence anchor bounds & fingerprint staleness
     for eid, rec in ev_by_id.items():
@@ -390,52 +466,142 @@ def check_notes(
         if is_audit_doc:
             continue
 
-        # 3b. Claim-strength lint
-        for lineno, line in enumerate(md.splitlines(), 1):
-            for term in STRONG_CLAIM_TERMS:
-                if term not in line:
+        # 3b. Active-recall `<details>` balance check (both profiles)
+        open_cnt = len(re.findall(r"<details\b", md, flags=re.IGNORECASE))
+        close_cnt = len(re.findall(r"</details>", md, flags=re.IGNORECASE))
+        if open_cnt != close_cnt:
+            stats["unclosed_details"] += 1
+            errors.append(
+                {
+                    "rule": "unclosed_details",
+                    "file": str(md_path),
+                    "open_count": open_cnt,
+                    "close_count": close_cnt,
+                    "message": f"unbalanced <details> tags: {open_cnt} open vs {close_cnt} close",
+                }
+            )
+
+        if profile == "strict":
+            # 3c. Strict claim-strength lint (requires verified evidence ID)
+            for lineno, line in enumerate(md.splitlines(), 1):
+                for term in STRONG_CLAIM_TERMS:
+                    if term not in line:
+                        continue
+                    if _is_quoted_or_negated_meta(line, term):
+                        continue
+                    stats["strong_claim_hits"] += 1
+                    cited_ids = [cid for cid in ev_by_id if _has_token_id(line, cid)]
+                    if not cited_ids:
+                        stats["unbacked_strong_claims"] += 1
+                        errors.append(
+                            {
+                                "rule": "unbacked_strong_claim",
+                                "file": str(md_path),
+                                "line": lineno,
+                                "term": term,
+                                "message": f"strong assertion '{term}' without verified evidence ID on line {lineno}",
+                            }
+                        )
+                        continue
+                    ok_support = False
+                    for cid in cited_ids:
+                        rec = ev_by_id[cid]
+                        qual = str(rec.get("qualifier") or "")
+                        if rec.get("verification") == "verified" and not any(q in qual for q in CONDITIONAL_QUALIFIERS):
+                            ok_support = True
+                            break
+                    if not ok_support:
+                        stats["unbacked_strong_claims"] += 1
+                        errors.append(
+                            {
+                                "rule": "overstated_strong_claim",
+                                "file": str(md_path),
+                                "line": lineno,
+                                "term": term,
+                                "cited_ids": cited_ids,
+                                "message": f"strong assertion '{term}' unsupported by unconditional verified evidence {cited_ids}",
+                            }
+                        )
+        else:
+            # 3c. Personal profile: student-first warnings (folded `<details>` excluded from body checks!)
+            body_md = _strip_details_blocks(md)
+            body_lines = [ln for ln in body_md.splitlines() if ln.strip()]
+            body_line_count = max(1, len(body_lines))
+            bloat_lines_in_file = 0
+
+            for lineno, line in enumerate(body_md.splitlines(), 1):
+                stripped = line.strip()
+                if not stripped:
                     continue
-                if _is_quoted_or_negated_meta(line, term):
-                    continue
-                stats["strong_claim_hits"] += 1
-                # Look for cited evidence ID in `[ID]` or `(ID)`
-                cited_ids = [cid for cid in ev_by_id if cid in line]
-                if not cited_ids:
-                    stats["unbacked_strong_claims"] += 1
-                    errors.append(
+
+                if _EXPOSED_ANSWER_RE.search(stripped):
+                    stats["exposed_answer_blocks"] += 1
+                    warnings.append(
                         {
-                            "rule": "unbacked_strong_claim",
+                            "rule": "exposed_answer_block",
                             "file": str(md_path),
                             "line": lineno,
-                            "term": term,
-                            "message": f"strong assertion '{term}' without verified evidence ID on line {lineno}",
-                        }
-                    )
-                    continue
-                ok_support = False
-                for cid in cited_ids:
-                    rec = ev_by_id[cid]
-                    qual = str(rec.get("qualifier") or "")
-                    if rec.get("verification") == "verified" and not any(q in qual for q in CONDITIONAL_QUALIFIERS):
-                        ok_support = True
-                        break
-                if not ok_support:
-                    stats["unbacked_strong_claims"] += 1
-                    errors.append(
-                        {
-                            "rule": "overstated_strong_claim",
-                            "file": str(md_path),
-                            "line": lineno,
-                            "term": term,
-                            "cited_ids": cited_ids,
-                            "message": f"strong assertion '{term}' unsupported by unconditional verified evidence {cited_ids}",
+                            "message": f"answer marker exposed outside <details> on line {lineno}",
                         }
                     )
 
-        # 3c. Active-recall spoiler check inside "先画" / prompt blocks before <details>
-        if solution_slides and "先画" in md:
+                if _BLOAT_HEADING_RE.search(stripped):
+                    stats["uncertainty_bloat_headings"] += 1
+                    warnings.append(
+                        {
+                            "rule": "uncertainty_bloat_heading",
+                            "file": str(md_path),
+                            "line": lineno,
+                            "message": f"uncertainty/audit heading in note body on line {lineno}: {stripped[:60]}",
+                        }
+                    )
+
+                if _BLOAT_BODY_RE.search(stripped):
+                    bloat_lines_in_file += 1
+                    stats["uncertainty_bloat_lines"] += 1
+
+                for term in PERSONAL_STRONG_CLAIM_TERMS:
+                    if term not in stripped:
+                        continue
+                    if _is_quoted_or_negated_meta(stripped, term):
+                        continue
+                    has_qual = any(q in stripped for q in PERSONAL_QUALIFIERS)
+                    has_anchor = bool(_SOURCE_ANCHOR_RE.search(stripped)) or any(
+                        _has_token_id(stripped, cid) for cid in ev_by_id
+                    )
+                    if not has_qual and not has_anchor:
+                        stats["unanchored_strong_claims"] += 1
+                        warnings.append(
+                            {
+                                "rule": "unanchored_strong_claim",
+                                "file": str(md_path),
+                                "line": lineno,
+                                "term": term,
+                                "message": f"blanket claim '{term}' without source anchor or qualifier on line {lineno}",
+                            }
+                        )
+                        break
+
+            bloat_ratio = bloat_lines_in_file / body_line_count
+            if bloat_lines_in_file >= 3 and bloat_ratio > 0.02:
+                warnings.append(
+                    {
+                        "rule": "uncertainty_bloat_body",
+                        "file": str(md_path),
+                        "bloat_lines": bloat_lines_in_file,
+                        "body_lines": body_line_count,
+                        "ratio": round(bloat_ratio, 4),
+                        "message": (
+                            f"{bloat_lines_in_file}/{body_line_count} ({bloat_ratio * 100:.1f}%) "
+                            "body lines are disclaimer/trivia noise; move minor gaps into one bottom <details> or omit"
+                        ),
+                    }
+                )
+
+        # 3d. Active-recall spoiler check inside prompt blocks before <details>
+        if solution_slides and any(trig in md for trig in SPOILER_TRIGGERS):
             for block in re.split(r"(?=\n##+ )", md):
-                if "先画" in block and "<details" in block:
+                if any(trig in block for trig in SPOILER_TRIGGERS) and "<details" in block:
                     before_fold = block.split("<details", 1)[0]
                     for sn in solution_slides:
                         if sn in before_fold.lower():
@@ -459,6 +625,7 @@ def check_notes(
 
     return {
         "ok": len(errors) == 0,
+        "profile": profile,
         "error_count": len(errors),
         "warning_count": len(warnings),
         "stats": stats,

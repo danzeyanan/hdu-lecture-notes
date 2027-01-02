@@ -30,6 +30,18 @@ from core.capture_state import VersionedRunStore, evaluate_capture_status
 from core.media_http import open_media
 from core.timeline import format_mmss
 
+DEFAULT_AUDIO_BITRATE = "24k"
+
+
+def _mp3_sample_rate(bitrate: str) -> int:
+    """MPEG-1 at 44.1 kHz rounds 24 kbps up to 32. Use MPEG-2 for low rates."""
+    rate = str(bitrate).strip().lower()
+    try:
+        bps = float(rate[:-1]) * 1000 if rate.endswith("k") else float(rate)
+    except ValueError:
+        return 44100  # Let ffmpeg handle other rate expressions as before.
+    return 16000 if bps < 32000 else 44100
+
 
 def _require_tool(name: str) -> str:
     path = shutil.which(name)
@@ -338,7 +350,9 @@ def extract_sample_frame(
 def _score_ppt_frame(img: Any) -> tuple[float, str]:
     import numpy as np
     from PIL import Image
-    from vision.slide_dedup import classify_video_source
+
+    from vision.blackboard import detect_blackboard_bbox
+    from vision.slide_dedup import _rgb_max_min, classify_video_source
 
     src_cls = classify_video_source(img)
     role = str(src_cls.get("role") or "classroom_camera")
@@ -352,6 +366,29 @@ def _score_ppt_frame(img: Any) -> tuple[float, str]:
         score += 0.8
     elif role == "dark_chalkboard":
         score -= 0.6
+
+    # Classroom-camera geometry penalty: real dark-green chalkboard on the right half
+    if role != "direct_ppt":
+        w, h = img.size
+        fallback_box = (
+            max(0, int(round(w * 0.42))),
+            max(0, int(round(h * 0.09))),
+            min(w, int(round(w * 0.98))),
+            min(h, int(round(h * 0.88))),
+        )
+        bbox = detect_blackboard_bbox(img)
+        if bbox != fallback_box and bbox[2] >= int(round(w * 0.65)):
+            crop_s = img.crop(bbox).convert("RGB").resize((160, 100), Image.Resampling.BILINEAR)
+            carr = np.asarray(crop_s, dtype=np.float32)
+            cr, cg, cb = carr[:, :, 0], carr[:, :, 1], carr[:, :, 2]
+            cluma = 0.299 * cr + 0.587 * cg + 0.114 * cb
+            cmx, cmn = _rgb_max_min(carr)
+            cchroma = cmx - cmn
+            dark_board_ratio = float(
+                ((cluma >= 16.0) & (cluma <= 115.0) & ((cg - cr) >= -8.0) & ((cg - cb) >= -10.0) & (cchroma <= 65.0)).mean()
+            )
+            if dark_board_ratio >= 0.25:
+                score -= 1.2
     return score, role
 
 
@@ -431,12 +468,13 @@ def extract_audio_to_mp3(
     video_path: Path,
     out_mp3_path: Path,
     *,
-    bitrate: str = "96k",
+    bitrate: str = DEFAULT_AUDIO_BITRATE,
     max_duration_s: float = 0.0,
     source_role: str = "teacher",
 ) -> dict[str, Any]:
-    """Extract first audio track from `video_path` to mono 44.1kHz MP3 in a single pass."""
+    """Extract first audio track from video_path to mono MP3 in a single pass."""
     ffmpeg = _require_tool("ffmpeg")
+    sample_rate = _mp3_sample_rate(bitrate)
     v_path = Path(video_path).resolve()
     mp3_path = Path(out_mp3_path).resolve()
     mp3_path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,7 +490,7 @@ def extract_audio_to_mp3(
             "-ac",
             "1",
             "-ar",
-            "44100",
+            str(sample_rate),
             "-c:a",
             "libmp3lame",
             "-b:a",
@@ -484,7 +522,7 @@ def extract_audio_to_mp3(
         "out_mp3_path": "audio.mp3",
         "audio_sec": round(audio_sec, 3),
         "file_bytes": int(file_bytes),
-        "sample_rate": 44100,
+        "sample_rate": int(probe.get("sample_rate") or sample_rate),
         "channels": 1,
         "bitrate": str(bitrate),
         "source_role": str(source_role),
@@ -950,17 +988,20 @@ def _build_exact_sync_points(
     return pts
 
 
-def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any]) -> dict[str, list[str]]:
+def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool = False) -> dict[str, list[str]]:
     from core.audit import resolve_session_relpath
-    from vision.contact_sheet import build_contact_sheets
+    from vision.contact_sheet import build_contact_sheets, filter_slides_for_sheets
 
     sheets_dir = session_dir / "sheets"
+    slides = manifest.get("slides", [])
+    if clean and slides:
+        slides, _ = filter_slides_for_sheets(slides, session_dir)
     ppt_items = []
-    for s in manifest.get("slides", []):
+    for s in slides:
         resolved, _ = resolve_session_relpath(session_dir, str(s.get("path") or ""))
         if resolved is None:
             continue
-        tag = "红笔" if s.get("has_annotations") else "PPT"
+        tag = s.get("_sheet_tag") or ("红笔" if s.get("has_annotations") else "PPT")
         lbl = f"#{s['index']:02d} | {format_mmss(s['t_start'])}-{format_mmss(s['t_end'])} | {tag}"
         ppt_items.append({"path": str(resolved), "label": lbl})
     ppt_sheets = build_contact_sheets(
@@ -995,7 +1036,7 @@ def ingest_lecture_videos(
     fps: float = 0.5,
     bb_fps: float = 0.25,
     audio_source: str = "auto",
-    audio_bitrate: str = "96k",
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
     trim_ppt_margins_flag: bool = False,
     no_blackboard: bool = False,
     max_lecture_minutes: float = 0.0,

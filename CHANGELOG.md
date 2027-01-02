@@ -2,6 +2,26 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [3.3.0] - 2027-01-02
+
+### Added
+
+- Export lecture audio and slides in upload batches with `pack`. Available sheet formats are PDF, JPG, PNG and a sampled overview.
+- Link citations in Markdown to original slides, board images and playback timestamps with `link-notes`. Check study notes with `check-notes --profile personal`.
+- Fetch a specific time range into a separate run, optionally without audio. Add per-stage transfer statistics and an option to disable full-download fallback.
+
+### Changed
+
+- Decode thumbnails before full-resolution slides, stream audio into FFmpeg and defer board processing until a frame is retained.
+- Keep annotated and cited slides during filtering. Write `sheets --clean` results to `sheets_clean/` so existing references retain their original numbering.
+- Check both audio tracks and screen activity before skipping an empty recording.
+
+### Fixed
+
+- Keep audible recordings after intermittent silence. Use recording time for tail trimming before restoring playback speed.
+- Check audio contents and export settings before reuse. Refresh regenerated sheets and retire verified stale output parts.
+- Resolve audio inside the selected recording directory, including for legacy manifests moved between computers.
+
 ## [3.2.0] - 2026-12-30
 ### Added
 - **Separated video duration, audio duration & playable coverage (`media_timing`)** across `core/mp4_sparse.py`, `core/video_ingest.py`, `core/timeline.py`, `core/capture_state.py`, `core/audit.py`, and `core/notes_check.py`:

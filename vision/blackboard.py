@@ -8,14 +8,14 @@ half beside the projection screen, avoiding the bottom copyright watermark bar.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageFilter
 
-from vision.slide_dedup import compute_slide_metrics
+from vision.slide_dedup import CANONICAL_H, CANONICAL_W, _rgb_max_min, compute_slide_metrics, to_canonical_rgb
 
 
 def _largest_true_run(mask: np.ndarray) -> tuple[int, int]:
@@ -55,7 +55,8 @@ def detect_blackboard_bbox(camera_img: Image.Image) -> tuple[int, int, int, int]
     arr = np.asarray(small, dtype=np.float32)
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    chroma = arr.max(axis=2) - arr.min(axis=2)
+    mx, mn = _rgb_max_min(arr)
+    chroma = mx - mn
 
     board_mask = (
         (luma >= 16.0)
@@ -113,6 +114,20 @@ def detect_blackboard_bbox(camera_img: Image.Image) -> tuple[int, int, int, int]
     return (x1, y1, x2, y2)
 
 
+def _median_u8_stack(arrays: list[np.ndarray]) -> np.ndarray:
+    """Fast exact temporal median over uint8 RGB arrays using np.partition."""
+    n = len(arrays)
+    if n == 1:
+        return arrays[0]
+    stack = np.stack(arrays, axis=0)
+    k = n // 2
+    if n % 2 == 1:
+        return np.partition(stack, k, axis=0)[k]
+    part = np.partition(stack, (k - 1, k), axis=0)
+    avg = (part[k - 1].astype(np.float32) + part[k].astype(np.float32)) * 0.5
+    return np.clip(np.round(avg), 0, 255).astype(np.uint8)
+
+
 def compute_temporal_median(frames: list[Image.Image]) -> Image.Image:
     """Compute pixelwise temporal median across frames to erase moving lecturer silhouettes."""
     if not frames:
@@ -126,9 +141,7 @@ def compute_temporal_median(frames: list[Image.Image]) -> Image.Image:
         if rgb.size != target_size:
             rgb = rgb.resize(target_size, Image.Resampling.BILINEAR)
         arrays.append(np.asarray(rgb, dtype=np.uint8))
-    stack = np.stack(arrays, axis=0)
-    med = np.median(stack, axis=0)
-    out = np.clip(np.round(med), 0, 255).astype(np.uint8)
+    out = _median_u8_stack(arrays)
     return Image.fromarray(out, mode="RGB")
 
 
@@ -141,7 +154,8 @@ def is_whiteboard_frame(
     small = cropped.convert("RGB").resize((160, 100), Image.Resampling.BILINEAR)
     arr = np.asarray(small, dtype=np.float32)
     luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    chroma = arr.max(axis=2) - arr.min(axis=2)
+    mx, mn = _rgb_max_min(arr)
+    chroma = mx - mn
     light_bg = float(((luma >= 155.0) & (chroma <= 35.0)).mean())
     dark_ink = float((luma <= 105.0).mean())
     return light_bg >= 0.45 and 0.004 <= dark_ink <= 0.30
@@ -157,7 +171,8 @@ def is_chalkboard_frame(
     arr = np.asarray(small, dtype=np.float32)
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    chroma = arr.max(axis=2) - arr.min(axis=2)
+    mx, mn = _rgb_max_min(arr)
+    chroma = mx - mn
     board_ratio = float(
         ((luma >= 16.0) & (luma <= 115.0) & ((g - r) >= -8.0) & ((g - b) >= -10.0) & (chroma <= 65.0)).mean()
     )
@@ -347,9 +362,12 @@ class BlackboardTracker:
         self._last_stable_raw: Image.Image | None = None
         self._last_stable_ts: float = 0.0
         self._last_saved_raw: Image.Image | None = None
+        self._last_saved_thumb_400: np.ndarray | None = None
         self._locked_bbox: tuple[int, int, int, int] | None = None
         self._locked_cam_size: tuple[int, int] | None = None
         self._scene_frames: list[tuple[float, Image.Image]] = []
+        self._scene_thumbs_160: list[np.ndarray] = []
+        self._scene_thumbs_400: list[np.ndarray] = []
         self._cached_median_key: tuple[int, ...] | None = None
         self._cached_median_img: Image.Image | None = None
 
@@ -363,6 +381,8 @@ class BlackboardTracker:
 
     def _clear_scene(self) -> None:
         self._scene_frames = []
+        self._scene_thumbs_160 = []
+        self._scene_thumbs_400 = []
         self._prev_median_thumb = None
         self._stable_streak = 0
         self._scene_change_streak = 0
@@ -389,6 +409,7 @@ class BlackboardTracker:
         enh_img.save(enh_path, format="PNG")
 
         self._last_saved_raw = raw_img.copy()
+        self._last_saved_thumb_400 = to_canonical_rgb(raw_img).astype(np.uint8)
         rec = BlackboardRecord(
             index=self._index,
             raw_path=str(raw_path),
@@ -402,6 +423,10 @@ class BlackboardTracker:
 
     def _flush_scene(self, trigger: str) -> BlackboardRecord | None:
         if len(self._scene_frames) >= self.min_median_frames:
+            if self._last_saved_thumb_400 is not None and len(self._scene_thumbs_400) >= self.min_median_frames:
+                med_400 = _median_u8_stack(self._scene_thumbs_400)
+                if compute_slide_metrics(self._last_saved_thumb_400, med_400)["ssim_mean"] >= self.dedup_ssim_max:
+                    return None
             med_img = self._get_cached_median()
             ts = self._scene_frames[-1][0]
             return self._maybe_save(
@@ -450,9 +475,14 @@ class BlackboardTracker:
             if 0.0 <= (lecture_ts - last_ts) < self.min_sample_interval_sec:
                 return None
 
-        thumb = np.asarray(
-            bb_crop.resize((160, 100), Image.Resampling.BILINEAR),
-            dtype=np.float32,
+        thumb_160_u8 = np.asarray(
+            bb_crop.convert("RGB").resize((160, 100), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
+        thumb = thumb_160_u8.astype(np.float32)
+        thumb_400_u8 = np.asarray(
+            bb_crop.convert("RGB").resize((CANONICAL_W, CANONICAL_H), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
         )
         if self._prev_thumb is not None:
             raw_mad = float(np.abs(thumb - self._prev_thumb).mean())
@@ -468,8 +498,8 @@ class BlackboardTracker:
 
         flushed: BlackboardRecord | None = None
         if len(self._scene_frames) >= self.min_median_frames:
-            cur_med = self._get_cached_median()
-            m = compute_slide_metrics(cur_med, bb_crop)
+            cur_med_400 = _median_u8_stack(self._scene_thumbs_400)
+            m = compute_slide_metrics(cur_med_400, thumb_400_u8)
             if m["ssim_mean"] < self.scene_change_ssim_min:
                 self._scene_change_streak += 1
                 if self._scene_change_streak >= 2:
@@ -479,19 +509,18 @@ class BlackboardTracker:
                 self._scene_change_streak = 0
 
         self._scene_frames.append((lecture_ts, bb_crop.copy()))
+        self._scene_thumbs_160.append(thumb_160_u8)
+        self._scene_thumbs_400.append(thumb_400_u8)
         if len(self._scene_frames) > self.median_window:
             self._scene_frames.pop(0)
+            self._scene_thumbs_160.pop(0)
+            self._scene_thumbs_400.pop(0)
         self._cached_median_key = None
         self._cached_median_img = None
 
         if len(self._scene_frames) >= self.min_median_frames:
-            med_img = self._get_cached_median()
-            self._last_stable_raw = med_img
+            med_thumb = _median_u8_stack(self._scene_thumbs_160).astype(np.float32)
             self._last_stable_ts = lecture_ts
-            med_thumb = np.asarray(
-                med_img.resize((160, 100), Image.Resampling.BILINEAR),
-                dtype=np.float32,
-            )
             if self._prev_median_thumb is not None:
                 med_mad = float(np.abs(med_thumb - self._prev_median_thumb).mean())
                 if med_mad < 2.5:
@@ -503,6 +532,12 @@ class BlackboardTracker:
             self._prev_median_thumb = med_thumb
 
             if self._stable_streak >= self.stability_frames_req:
+                if self._last_saved_thumb_400 is not None:
+                    med_400 = _median_u8_stack(self._scene_thumbs_400)
+                    if compute_slide_metrics(self._last_saved_thumb_400, med_400)["ssim_mean"] >= self.dedup_ssim_max:
+                        return flushed
+                med_img = self._get_cached_median()
+                self._last_stable_raw = med_img
                 saved = self._maybe_save(
                     med_img,
                     lecture_ts,
