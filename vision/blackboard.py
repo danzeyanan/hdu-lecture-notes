@@ -145,22 +145,6 @@ def compute_temporal_median(frames: list[Image.Image]) -> Image.Image:
     return Image.fromarray(out, mode="RGB")
 
 
-def is_whiteboard_frame(
-    camera_img: Image.Image,
-    crop_box: tuple[int, int, int, int],
-) -> bool:
-    """Return True for light-background dry-erase whiteboards with dark ink strokes."""
-    cropped = camera_img.crop(crop_box)
-    small = cropped.convert("RGB").resize((160, 100), Image.Resampling.BILINEAR)
-    arr = np.asarray(small, dtype=np.float32)
-    luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    mx, mn = _rgb_max_min(arr)
-    chroma = mx - mn
-    light_bg = float(((luma >= 155.0) & (chroma <= 35.0)).mean())
-    dark_ink = float((luma <= 105.0).mean())
-    return light_bg >= 0.45 and 0.004 <= dark_ink <= 0.30
-
-
 def is_chalkboard_frame(
     camera_img: Image.Image,
     crop_box: tuple[int, int, int, int],

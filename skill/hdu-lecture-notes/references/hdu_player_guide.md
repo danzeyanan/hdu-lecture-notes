@@ -17,7 +17,7 @@
 ## 录制播放过程
 
 - `record` 默认请求“教师1”、双屏和 2.0 倍速，按页面实际支持和听感调整。若只检测到一路，查看 `layout_degraded`。截图录制时保持可见窗口展开，或使用 CDP 截图。
-- 虚拟声卡用于环回录音。`fetch` 的媒体提取不经过声卡，但当前 `launch` 启动前会查找空闲虚拟声卡。并发录制按空闲设备分配独立进程，子进程用 `--strict-sink` 固定设备。
+- 虚拟声卡用于环回录音。无虚拟声卡时 `launch` 仅温和提示，不影响 `fetch`；只有 `record` 需要虚拟声卡。并发录制按空闲设备分配独立进程，子进程用 `--strict-sink` 固定设备。
 - 录制时 `setSinkId` 路由失败应保持静音并暂停。遇到 `SILENCE_GUARD_TRIGGERED`、`sink_error` 或静音告警，检查 `audio.silence_spans`、播放器声道和 `sink_state.lastError`，保留 Windows 系统音量及默认设备设置。
 - 遇到 `fallback_v3`，查看 `visual_anomalies` 并核查对应画面。遇到 `stalled_buffering` 或 `video_not_ready`，检查网络、选课状态和播放器就绪情况后再重试。
 

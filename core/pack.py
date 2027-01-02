@@ -137,7 +137,7 @@ def _transcode_audio(
     if eff_speed > 1.05 or eff_speed < 0.95:
         cmd.extend(["-af", _build_atempo_chain(eff_speed)])
     cmd.extend(["-ac", "1", "-ar", "16000", "-b:a", audio_bitrate, str(dst_mp3)])
-    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
 
 
 def _split_mp3_if_oversize(
@@ -161,6 +161,7 @@ def _split_mp3_if_oversize(
 
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -177,7 +178,7 @@ def _split_mp3_if_oversize(
         "copy",
         pattern,
     ]
-    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    subprocess.run(cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     parts = sorted(mp3_path.parent.glob(f"{stem}_part*.mp3"), key=lambda p: int(p.stem.split("_part")[-1]))
     if not parts or any(not 0 < p.stat().st_size <= max_bytes for p in parts):
         raise ValueError(f"Audio split failed to meet the file limit for {mp3_path.name}")

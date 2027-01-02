@@ -1535,6 +1535,12 @@ class CDPClient:
             return ""
         return self.get_cookies_for_url(clean_urls[0])
 
+    def __enter__(self) -> CDPClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

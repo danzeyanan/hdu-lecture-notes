@@ -3,9 +3,13 @@
 Repository guide for human and AI contributors working on `hdu-lecture-notes`.
 
 ## Layout
-- `hdu_capture.py` — Unified CLI (`launch`, `handoff`, `fetch`, `ingest`, `record`, `sheets`, `status`, `audit`, `timeline`, `read-plan`, `check-notes`). Lazy-imports Win32/PyAudio/Chrome so offline commands run on pure stdlib.
-- `core/video_ingest.py` — MP4 probing, track selection, slide classification, audio extraction, frame decoding, nominal 1× timing and resumable downloads.
-- `core/mp4_sparse.py` — remote MP4 index parsing, HTTP byte ranges, AAC extraction, H.264 keyframe decoding and blackboard sampling.
+- `hdu_capture.py` — Unified CLI (`launch`, `handoff`, `fetch`, `ingest`, `record`, `pack`, `link-notes`, `clean`, `sheets`, `status`, `audit`, `timeline`, `read-plan`, `check-notes`). Lazy-imports Win32/PyAudio/Chrome so offline commands run on pure stdlib.
+- `core/video_ingest.py` — MP4 probing, track selection, slide classification, audio extraction, frame decoding, shared bounded stderr drainer, sheet rebuild helper, nominal 1× timing and resumable downloads.
+- `core/mp4_sparse.py` — Remote MP4 index parsing, HTTP byte ranges, AAC extraction, H.264 keyframe decoding and blackboard sampling.
+- `core/media_http.py` — Shared cross-origin redirect credential stripping and HTTP opener helpers.
+- `core/pack.py` — Upload batch exporter producing PDF/JPG/PNG/overview sheets, <=9.8 MB audio segments, and `INDEX.md`.
+- `core/notes_linker.py` — Bundles cited slides/boards into `notes/_assets/`, generates cited-only offline `review.html`, and safely detaches audio links for archiving.
+- `core/clean.py` — Pure-stdlib 3-stage media lifecycle cleaner (`staging`, `slim`, `archive`) with dry-run default, Recycle Bin support, and hard safety guards.
 - `core/timeline.py` — Segmented dual-time timeline interpolation, union coverage, `current.json`/legacy manifest loader, and XSS-safe offline `review.html` generator.
 - `core/audit.py` — Read-only offline course auditor, path traversal guard, incremental cache, and representative slide selector.
 - `core/capture_state.py` — Pure-Python `PlaybackProgressTracker`, exclusive sink allocator, unified `evaluate_capture_status`, and atomic `VersionedRunStore`.
@@ -14,7 +18,7 @@ Repository guide for human and AI contributors working on `hdu-lecture-notes`.
 - `browser/cdp_bridge.py` — Zero-dependency stdlib WebSocket CDP bridge, fail-closed `setSinkId` SPA hook (pre-installed on `about:blank`), headless handoff, HDU UI automation with verified flags, and multi-window helpers.
 - `vision/win32_capture.py` — 64-bit safe `PrintWindow(PW_RENDERFULLCONTENT)` capture & health monitor (static-PPT safe in CDP mode + anomaly recovery).
 - `vision/slide_dedup.py` — Dual-Gate PPT deduplication, 1-frame pre-flip ink preservation, OSD clock mask, source classifier, and red-pen clustering.
-- `vision/blackboard.py` — Adaptive chalkboard ROI, OSD clock trim, PTZ pan gate, smart-screen/whiteboard helpers, cached temporal median lecturer erasure, and chalk enhancement.
+- `vision/blackboard.py` — Adaptive chalkboard ROI, OSD clock trim, PTZ pan gate, smart-screen filter, cached temporal median lecturer erasure, and chalk enhancement.
 - `vision/contact_sheet.py` — `3x2` / `2x2` native-tile timestamp contact sheet builder.
 - `tests/test_pipeline.py` and `tests/test_v24_suite.py` — Unit & E2E verification tests (auto-cleans temp artifacts).
 - `skill/hdu-lecture-notes/` — Single-source Agent Skill specification, player guide, and notes-generation prompt.

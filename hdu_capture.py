@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from core.audit import audit_course, resolve_session_relpath
+from core.audit import relpath_str as _relpath_str
 from core.capture_state import (
     PlaybackProgressTracker,
     VersionedRunStore,
@@ -44,12 +45,13 @@ from core.capture_state import (
 from core.notes_check import build_read_plan, check_notes
 from core.timeline import build_timeline, format_mmss, generate_review_html, load_session_manifest
 from core.video_ingest import DEFAULT_AUDIO_BITRATE
+from core.video_ingest import rebuild_session_sheets as _rebuild_sheets
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CDP_PORT = 9229
 DEFAULT_PROFILE_DIR = PROJECT_ROOT / "browser_profile"
 SESSIONS_DIR = PROJECT_ROOT / "sessions"
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 
 
 def _parse_clock_seconds(token: str) -> float:
@@ -140,52 +142,6 @@ def _sanitize_select_info(sel: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(val, str) and "?" in val:
             clean[k] = val.split("?", 1)[0] + "?<redacted>"
     return clean
-
-
-def _relpath_str(path: Path | str, base_dir: Path) -> str:
-    try:
-        return Path(path).resolve().relative_to(base_dir.resolve()).as_posix()
-    except Exception:
-        return Path(path).as_posix()
-
-
-def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool = False) -> dict[str, list[str]]:
-    from vision.contact_sheet import build_contact_sheets, filter_blackboard_for_sheets, filter_slides_for_sheets
-
-    sheets_dir = session_dir / ("sheets_clean" if clean else "sheets")
-    slides = manifest.get("slides", [])
-    if clean and slides:
-        slides, _ = filter_slides_for_sheets(slides, session_dir)
-    ppt_items = []
-    for s in slides:
-        resolved, _ = resolve_session_relpath(session_dir, str(s.get("path") or ""))
-        if resolved is None:
-            continue
-        tag = s.get("_sheet_tag") or ("红笔" if s.get("has_annotations") else "PPT")
-        lbl = f"#{s['index']:02d} | {format_mmss(s['t_start'])}-{format_mmss(s['t_end'])} | {tag}"
-        ppt_items.append({"path": str(resolved), "label": lbl})
-    ppt_sheets = build_contact_sheets(
-        ppt_items, sheets_dir, prefix="ppt_sheet", cols=3, rows=2, min_tile_w=400, max_tile_w=540
-    )
-
-    bbs = manifest.get("blackboard", [])
-    if clean and bbs:
-        bbs, _ = filter_blackboard_for_sheets(bbs, session_dir)
-    bb_items = []
-    for b in bbs:
-        resolved, _ = resolve_session_relpath(session_dir, str(b.get("enhanced_path") or ""))
-        if resolved is None:
-            continue
-        lbl = f"BB#{b['index']:02d} | {format_mmss(b['lecture_ts'])} | 黑板增强"
-        bb_items.append({"path": str(resolved), "label": lbl})
-    bb_sheets = build_contact_sheets(
-        bb_items, sheets_dir, prefix="bb_sheet", cols=2, rows=2, min_tile_w=460, max_tile_w=640
-    )
-
-    return {
-        "ppt_sheets": [_relpath_str(p, session_dir) for p in ppt_sheets],
-        "bb_sheets": [_relpath_str(p, session_dir) for p in bb_sheets],
-    }
 
 
 def _css_rect_to_viewport_px(
@@ -1752,7 +1708,6 @@ def _fetch_single_session(
         if skipped_teacher_url and not effective_no_bb and int(manifest.get("exit_code", 0)) == 0:
             try:
                 from core.mp4_sparse import extract_sparse_blackboard_from_url
-                from core.video_ingest import _rebuild_sheets as _rebuild_v3_sheets
 
                 artifact_dir = (session_dir / "runs" / run_id) if use_versioned else session_dir
                 bb_dir = artifact_dir / "blackboard"
@@ -1776,7 +1731,7 @@ def _fetch_single_session(
                         bb_dicts.append(d)
                     manifest["blackboard"] = bb_dicts
                     if bool(getattr(args, "sheets", False)):
-                        manifest["sheets"] = _rebuild_v3_sheets(artifact_dir, manifest)
+                        manifest["sheets"] = _rebuild_sheets(artifact_dir, manifest)
                     else:
                         manifest["sheets"] = {"ppt_sheets": [], "bb_sheets": []}
                     manifest.setdefault("source_media", {})["teacher"] = bb_meta

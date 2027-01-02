@@ -23,9 +23,9 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from core.audit import probe_audio_fast
+from core.audit import probe_audio_fast, relpath_str
 from core.capture_state import VersionedRunStore, evaluate_capture_status
 from core.media_http import open_media
 from core.timeline import format_mmss
@@ -67,11 +67,50 @@ def _parse_fps(rate_str: str | None) -> float:
         return 0.0
 
 
-def _relpath_str(path: Path | str, base_dir: Path) -> str:
-    try:
-        return Path(path).resolve().relative_to(base_dir.resolve()).as_posix()
-    except Exception:
-        return Path(path).as_posix()
+_relpath_str = relpath_str
+
+
+def spawn_bounded_stderr_drainer(
+    pipe: Any,
+    *,
+    max_bytes: int = 65536,
+    tail_bytes: int = 0,
+) -> tuple[threading.Thread, Callable[[], bytes]]:
+    """Drain a subprocess stderr pipe to EOF while keeping memory strictly bounded.
+
+    Retains up to the first `max_bytes` bytes; if `tail_bytes > 0` and output overflows
+    `max_bytes`, also keeps the rolling last `tail_bytes` bytes so trailing summaries
+    (such as FFmpeg `volumedetect` totals) are never lost.
+    """
+    head = bytearray()
+    tail = bytearray()
+    cap = max(0, int(max_bytes))
+    tail_cap = max(0, int(tail_bytes))
+
+    def _drain() -> None:
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if len(head) < cap:
+                    room = cap - len(head)
+                    head.extend(chunk[:room])
+                    rem = chunk[room:]
+                else:
+                    rem = chunk
+                if rem and tail_cap > 0:
+                    tail.extend(rem)
+                    if len(tail) > tail_cap:
+                        del tail[:-tail_cap]
+        except (OSError, ValueError):
+            pass
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return thread, lambda: bytes(head) + bytes(tail)
 
 
 def _parse_db_value(text: str, pattern: str, default: float = -91.0) -> float:
@@ -273,7 +312,8 @@ def choose_audio_source(
     if not has_teacher and not has_ppt:
         raise RuntimeError("no_audio_stream_in_videos")
 
-    assert teacher_info is not None and ppt_info is not None
+    if teacher_info is None or ppt_info is None:
+        raise RuntimeError("missing_video_info_for_audio_selection")
     t_loud = probe_audio_loudness(Path(teacher_info["path"]), duration_s=float(teacher_info.get("duration_s") or 0.0))
     p_loud = probe_audio_loudness(Path(ppt_info["path"]), duration_s=float(ppt_info.get("duration_s") or 0.0))
     details = {"preference": pref, "teacher_loudness": t_loud, "ppt_loudness": p_loud}
@@ -571,26 +611,14 @@ def iter_video_frames(
     )
 
     frame_bytes = int(width) * int(height) * 3
-    stderr_chunks: list[bytes] = []
-
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    def _drain_stderr() -> None:
-        if proc.stderr is None:
-            return
-        while True:
-            chunk = proc.stderr.read(4096)
-            if not chunk:
-                break
-            stderr_chunks.append(chunk)
-
-    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    err_thread.start()
+    err_thread, get_stderr = spawn_bounded_stderr_drainer(proc.stderr, max_bytes=65536)
 
     idx = 0
     exhausted = False
     try:
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            raise RuntimeError("FFmpeg stdout pipe unavailable")
         while True:
             buf = _read_exact(proc.stdout, frame_bytes)
             if len(buf) < frame_bytes:
@@ -629,7 +657,7 @@ def iter_video_frames(
                 pass
 
     if exhausted and rc != 0:
-        err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()[:400]
+        err_txt = get_stderr().decode("utf-8", errors="replace").strip()[:400]
         raise RuntimeError(f"FFmpeg frame extraction failed (exit={rc}): {err_txt}")
 
 
@@ -988,11 +1016,11 @@ def _build_exact_sync_points(
     return pts
 
 
-def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool = False) -> dict[str, list[str]]:
+def rebuild_session_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool = False) -> dict[str, list[str]]:
     from core.audit import resolve_session_relpath
-    from vision.contact_sheet import build_contact_sheets, filter_slides_for_sheets
+    from vision.contact_sheet import build_contact_sheets, filter_blackboard_for_sheets, filter_slides_for_sheets
 
-    sheets_dir = session_dir / "sheets"
+    sheets_dir = session_dir / ("sheets_clean" if clean else "sheets")
     slides = manifest.get("slides", [])
     if clean and slides:
         slides, _ = filter_slides_for_sheets(slides, session_dir)
@@ -1008,8 +1036,11 @@ def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool 
         ppt_items, sheets_dir, prefix="ppt_sheet", cols=3, rows=2, min_tile_w=400, max_tile_w=540
     )
 
+    bbs = manifest.get("blackboard", [])
+    if clean and bbs:
+        bbs, _ = filter_blackboard_for_sheets(bbs, session_dir)
     bb_items = []
-    for b in manifest.get("blackboard", []):
+    for b in bbs:
         resolved, _ = resolve_session_relpath(session_dir, str(b.get("enhanced_path") or ""))
         if resolved is None:
             continue
@@ -1023,6 +1054,9 @@ def _rebuild_sheets(session_dir: Path, manifest: dict[str, Any], *, clean: bool 
         "ppt_sheets": [_relpath_str(p, session_dir) for p in ppt_sheets],
         "bb_sheets": [_relpath_str(p, session_dir) for p in bb_sheets],
     }
+
+
+_rebuild_sheets = rebuild_session_sheets
 
 
 def ingest_lecture_videos(

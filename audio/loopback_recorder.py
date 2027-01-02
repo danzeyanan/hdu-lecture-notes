@@ -483,7 +483,8 @@ class VirtualLoopbackRecorder:
     def _writer_loop(self) -> None:
         channels = self.sink.channels
         bytes_per_frame = channels * 2
-        assert self._ffmpeg_proc is not None and self._ffmpeg_proc.stdin is not None
+        if self._ffmpeg_proc is None or self._ffmpeg_proc.stdin is None:
+            raise RuntimeError("FFmpeg stdin pipe unavailable")
         stdin = self._ffmpeg_proc.stdin
         while True:
             chunk = self._queue.get()

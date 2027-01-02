@@ -254,6 +254,20 @@ def save_sheets_pdf(
     return []
 
 
+def _load_canonical_thumbs(paths: list[Path]) -> list[np.ndarray]:
+    """Load and resize images to canonical RGB arrays in parallel when count > 8."""
+    from vision.slide_dedup import to_canonical_rgb
+
+    def _load_one(path: Path) -> np.ndarray:
+        with Image.open(path) as im:
+            return to_canonical_rgb(im)
+
+    if len(paths) > 8:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(_load_one, paths))
+    return [_load_one(p) for p in paths]
+
+
 def filter_slides_for_sheets(
     slides: list[dict[str, Any]],
     run_dir: Path,
@@ -267,7 +281,7 @@ def filter_slides_for_sheets(
     """
     from core.audit import resolve_session_relpath
     from core.notes_linker import referenced_slide_indices
-    from vision.slide_dedup import compute_slide_metrics, to_canonical_rgb
+    from vision.slide_dedup import compute_slide_metrics
 
     cited = referenced_slide_indices(run_dir)
 
@@ -301,16 +315,8 @@ def filter_slides_for_sheets(
             "revisit_deduped": 0,
         }
 
-    def _load_thumb(path: Path) -> np.ndarray:
-        with Image.open(path) as im:
-            return to_canonical_rgb(im)
-
     paths = [p for _, p in entries]
-    if len(paths) > 8:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            thumbs = list(pool.map(_load_thumb, paths))
-    else:
-        thumbs = [_load_thumb(p) for p in paths]
+    thumbs = _load_canonical_thumbs(paths)
 
     pairs: list[tuple[dict[str, Any], np.ndarray]] = [
         (entries[i][0], thumbs[i]) for i in range(len(entries))
@@ -546,7 +552,7 @@ def filter_blackboard_for_sheets(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Non-destructive pure-NumPy blackboard filter: drop blank boards and near-identical duplicates."""
     from core.audit import resolve_session_relpath
-    from vision.slide_dedup import compute_slide_metrics, to_canonical_rgb
+    from vision.slide_dedup import compute_slide_metrics
 
     raw_n = len(boards)
     if raw_n == 0:
@@ -567,16 +573,8 @@ def filter_blackboard_for_sheets(
     if not entries:
         return [], {"raw": raw_n, "kept": 0, "blank_dropped": 0, "dup_dropped": 0}
 
-    def _load_thumb(path: Path) -> np.ndarray:
-        with Image.open(path) as im:
-            return to_canonical_rgb(im)
-
     paths = [p for _, p in entries]
-    if len(paths) > 8:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            thumbs = list(pool.map(_load_thumb, paths))
-    else:
-        thumbs = [_load_thumb(p) for p in paths]
+    thumbs = _load_canonical_thumbs(paths)
 
     # Pass 1: Drop near-blank / empty boards (uniform background with negligible chalk/ink)
     pass1: list[tuple[dict[str, Any], np.ndarray]] = []

@@ -44,6 +44,7 @@ from core.video_ingest import (
     _relpath_str,
     _require_tool,
     _score_ppt_frame,
+    spawn_bounded_stderr_drainer,
 )
 
 # Capture original urlopen so unit tests patching urllib.request.urlopen bypass keep-alive pool
@@ -169,8 +170,14 @@ class _KeepAlivePool:
 
     def __init__(self) -> None:
         self._local = threading.local()
-        self._all_conns: list[http.client.HTTPConnection] = []
+        self._all_conns: set[http.client.HTTPConnection] = set()
         self._lock = threading.Lock()
+
+    def __enter__(self) -> _KeepAlivePool:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close_all()
 
     def _get_map(self) -> dict[tuple[str, str, int], http.client.HTTPConnection]:
         m = getattr(self._local, "conns", None)
@@ -191,13 +198,15 @@ class _KeepAlivePool:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conns[origin] = conn
         with self._lock:
-            self._all_conns.append(conn)
+            self._all_conns.add(conn)
         return conn
 
     def _drop(self, origin: tuple[str, str, int]) -> None:
         conns = self._get_map()
         conn = conns.pop(origin, None)
         if conn is not None:
+            with self._lock:
+                self._all_conns.discard(conn)
             try:
                 conn.close()
             except OSError:
@@ -207,6 +216,7 @@ class _KeepAlivePool:
         with self._lock:
             items = list(self._all_conns)
             self._all_conns.clear()
+            self._local = threading.local()
         for conn in items:
             try:
                 conn.close()
@@ -632,7 +642,8 @@ def parse_moov_tracks(moov_bytes: bytes) -> dict[str, Any]:
                 raise SparseUnsupportedError("Truncated stco table")
             offsets = list(struct.unpack(f">{ccnt}I", moov_bytes[stco[0] + 8 : stco[0] + 8 + 4 * ccnt]))
         else:
-            assert co64 is not None
+            if co64 is None:
+                raise SparseUnsupportedError("Missing stco/co64 chunk offset table")
             ccnt = struct.unpack(">I", moov_bytes[co64[0] + 4 : co64[0] + 8])[0]
             if co64[0] + 8 + 8 * ccnt > co64[1]:
                 raise SparseUnsupportedError("Truncated co64 table")
@@ -1510,11 +1521,11 @@ def iter_decoded_annexb_keyframes(
 
     yielded = 0
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stderr_chunks: list[bytes] = []
 
     def _writer() -> None:
         try:
-            assert proc.stdin is not None
+            if proc.stdin is None:
+                return
             for raw_s in raw_samples:
                 proc.stdin.write(avcc_sample_to_annexb(raw_s, avcc))
             proc.stdin.flush()
@@ -1527,23 +1538,14 @@ def iter_decoded_annexb_keyframes(
                 except OSError:
                     pass
 
-    def _drain_stderr() -> None:
-        if proc.stderr is None:
-            return
-        while True:
-            ch = proc.stderr.read(4096)
-            if not ch:
-                break
-            stderr_chunks.append(ch)
-
     w_thread = threading.Thread(target=_writer, daemon=True)
-    e_thread = threading.Thread(target=_drain_stderr, daemon=True)
     w_thread.start()
-    e_thread.start()
+    e_thread, _get_stderr = spawn_bounded_stderr_drainer(proc.stderr, max_bytes=65536)
 
     aborted_early = False
     try:
-        assert proc.stdout is not None
+        if proc.stdout is None:
+            raise RuntimeError("FFmpeg stdout pipe unavailable")
         while yielded < len(raw_samples):
             buf = _read_exact_pipe(proc.stdout, frame_bytes)
             if len(buf) < frame_bytes:
@@ -1816,23 +1818,13 @@ def extract_sparse_audio_to_mp3(
     done_spans = 0
     start_wall = time.monotonic()
     last_log = start_wall
-    stderr_chunks: list[bytes] = []
     completed_ok = False
     pipe_broken = False
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
-    def _drain_stderr() -> None:
-        if proc.stderr is None:
-            return
-        while True:
-            ch = proc.stderr.read(4096)
-            if not ch:
-                break
-            stderr_chunks.append(ch)
-
-    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-    err_thread.start()
+    err_thread, get_stderr = spawn_bounded_stderr_drainer(
+        proc.stderr, max_bytes=2 * 1024 * 1024, tail_bytes=65536
+    )
 
     def _fetch_group(b: list[tuple[int, int]]) -> tuple[list[bytes], int]:
         return _fetch_single_batch(
@@ -1908,7 +1900,7 @@ def extract_sparse_audio_to_mp3(
                 pass
         rc = proc.wait(timeout=300)
         err_thread.join(timeout=10.0)
-        stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        stderr = get_stderr().decode("utf-8", errors="replace")
         completed_ok = True
 
         elapsed_a = max(0.001, time.monotonic() - start_wall)
@@ -2174,9 +2166,8 @@ def extract_sparse_blackboard_from_url(
     """Fetch sparse teacher/chalkboard keyframes from a remote MP4 via moov + multipart Range."""
     from vision.blackboard import BlackboardTracker
 
-    pool = _KeepAlivePool()
     http_stats = _HttpStats()
-    try:
+    with _KeepAlivePool() as pool:
         total_bytes = head_content_length(url, headers, conn_pool=pool)
         moov_bytes, wire = fetch_mp4_moov(url, headers, total_bytes, conn_pool=pool, http_stats=http_stats)
         tracks = parse_moov_tracks(moov_bytes)
@@ -2222,8 +2213,6 @@ def extract_sparse_blackboard_from_url(
             "frames_fetched": len(picked),
         }
         return records, wire, meta
-    finally:
-        pool.close_all()
 
 
 def _headers_for_url(headers_arg: dict[str, str] | dict[str, dict[str, str]], url: str) -> dict[str, str]:
@@ -2276,9 +2265,7 @@ def ingest_sparse_streams(
     wire_bytes = 0
     original_total_bytes = 0
     http_stats = _HttpStats()
-    conn_pool = _KeepAlivePool()
-
-    try:
+    with _KeepAlivePool() as conn_pool:
         # Step 1: Probe Content-Length and fetch ONLY moov tables (~2 MiB each)
         stream_entries: list[dict[str, Any]] = []
         for idx, u in enumerate(urls):
@@ -2695,7 +2682,8 @@ def ingest_sparse_streams(
             elif not has_ppt_a and not has_tea_a:
                 raise SparseUnsupportedError("No supported AAC audio track found in streams")
             else:
-                assert teacher_entry is not None
+                if teacher_entry is None:
+                    raise SparseUnsupportedError("Missing teacher stream for audio comparison")
                 if cached_p_loud is not None:
                     p_loud = cached_p_loud
                 else:
@@ -3106,5 +3094,3 @@ def ingest_sparse_streams(
         if verdict["review_flags"]:
             print(f"  Flags        : {verdict['review_flags']}")
         return manifest
-    finally:
-        conn_pool.close_all()

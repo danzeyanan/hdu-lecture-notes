@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdu-lecture-notes"
-version = "3.3.0"
+version = "3.4.0"
 description = "HDU Smart Classroom lecture notes from HTTP byte ranges, local MP4 files or background recording, with audio extraction, slide deduplication and blackboard enhancement."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,7 +27,10 @@ hdu-capture = "hdu_capture:main"
 
 [tool.setuptools]
 py-modules = ["hdu_capture"]
-packages = ["core", "audio", "browser", "vision"]
+packages = ["core", "audio", "browser", "vision", "skill"]
+
+[tool.setuptools.package-data]
+skill = ["hdu-lecture-notes/SKILL.md", "hdu-lecture-notes/references/*.md"]
 
 [tool.ruff]
 target-version = "py311"

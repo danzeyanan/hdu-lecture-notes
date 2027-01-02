@@ -187,33 +187,6 @@ def classify_video_source(img: Image.Image, meta: dict[str, Any] | None = None) 
     return {"role": "classroom_camera", "confidence": 0.6}
 
 
-class DualVideoSourceTracker:
-    """Applies hysteresis so transient speaker occlusion never flips PPT/camera role assignments."""
-
-    def __init__(self, confirm_frames: int = 3):
-        self.confirm_frames = max(1, int(confirm_frames))
-        self.locked_roles: dict[int, str] = {}
-        self._pending: dict[int, tuple[str, int]] = {}
-
-    def update(self, stream_idx: int, role: str) -> str:
-        cur = self.locked_roles.get(stream_idx)
-        if cur is None:
-            self.locked_roles[stream_idx] = role
-            self._pending.pop(stream_idx, None)
-            return role
-        if role == cur:
-            self._pending.pop(stream_idx, None)
-            return cur
-        p_role, count = self._pending.get(stream_idx, (role, 0))
-        count = count + 1 if p_role == role else 1
-        if count >= self.confirm_frames:
-            self.locked_roles[stream_idx] = role
-            self._pending.pop(stream_idx, None)
-            return role
-        self._pending[stream_idx] = (role, count)
-        return cur
-
-
 def compute_slide_metrics(
     img_a: Image.Image | np.ndarray,
     img_b: Image.Image | np.ndarray,

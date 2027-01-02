@@ -659,23 +659,22 @@ class VersionedRunStore:
                 return False
 
         new_rank = STATUS_RANK.get(capture_status, 0)
-        if not force and ptr_path.is_file():
+        legacy_path = s_dir / "manifest.json"
+        if not force and (ptr_path.is_file() or legacy_path.is_file()):
             try:
-                old = json.loads(ptr_path.read_text(encoding="utf-8-sig"))
-                old_rank = STATUS_RANK.get(str(old.get("capture_status") or ""), 0)
-                if new_rank < old_rank:
-                    return False
-            except Exception:
-                pass
-        elif not force and (s_dir / "manifest.json").is_file():
-            # Protect healthy legacy flat session against demotion by failed/partial versioned run
-            try:
-                leg_data = json.loads((s_dir / "manifest.json").read_text(encoding="utf-8-sig"))
-                leg_status = evaluate_capture_status(leg_data, s_dir)["capture_status"]
-                if new_rank < STATUS_RANK.get(leg_status, 0):
-                    return False
-            except Exception:
-                pass
+                if ptr_path.is_file():
+                    old = json.loads(ptr_path.read_text(encoding="utf-8-sig"))
+                    old_rank = STATUS_RANK[old["capture_status"]]
+                else:
+                    legacy = json.loads(legacy_path.read_text(encoding="utf-8-sig"))
+                    if not isinstance(legacy, dict) or not legacy.keys() & {"audio", "slides", "stop_reason"}:
+                        raise ValueError("Unrecognized legacy manifest")
+                    old_rank = STATUS_RANK[evaluate_capture_status(legacy, s_dir)["capture_status"]]
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                # Unknown state must not let a failed or partial attempt replace a usable recording.
+                old_rank = STATUS_RANK["review"]
+            if new_rank < old_rank:
+                return False
 
         VersionedRunStore.atomic_write_json(
             ptr_path,

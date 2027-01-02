@@ -66,6 +66,14 @@ def resolve_session_relpath(session_dir: Path, raw_path: str) -> tuple[Path | No
     return (target, "ok_rel") if target.is_file() else (None, "missing")
 
 
+def relpath_str(path: Path | str, base_dir: Path) -> str:
+    """Return POSIX relative path when inside `base_dir`, else POSIX path."""
+    try:
+        return Path(path).resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
 def resolve_audio_path(run_dir: Path, manifest: dict[str, Any]) -> Path | None:
     """Use the active run even if a legacy manifest points to a previous absolute location."""
     raw = str((manifest.get("audio") or {}).get("out_mp3_path") or "audio.mp3")

@@ -2,6 +2,25 @@
 
 All notable changes to `hdu-lecture-notes` are documented in this file.
 
+## [3.4.0] - 2027-01-02
+
+### Added
+
+- Bundle cited images with `link-notes --bundle-assets`. Use `--detach-audio` to keep timestamps when taking notes offline.
+- Preview staged cleanup with `clean`. The `staging`, `slim` and `archive` stages require `--apply` to delete files. Windows uses the Recycle Bin by default.
+- Include the study prompts in the Python wheel and verify that the CLI and package versions agree.
+
+### Changed
+
+- Skip loose PNG sheets during `fetch` by default. Rebuild them on demand and filter blank or repeated boards when exporting clean sheets.
+- Bound FFmpeg diagnostic buffers, limit audio conversion and splitting time, and release HTTP connections after use.
+
+### Fixed
+
+- Keep the exact image version linked from a note. Preserve review pages used by other notes, drafts and copies.
+- Report missing lecture images during export. Protect linked files and annotated slides during cleanup.
+- Prevent failed or partial captures from replacing an existing run when its status cannot be read.
+
 ## [3.3.0] - 2027-01-02
 
 ### Added

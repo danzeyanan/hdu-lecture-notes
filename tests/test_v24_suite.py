@@ -516,5 +516,184 @@ class V24SuiteTests(unittest.TestCase):
             _cleanup(tmp)
 
 
+class TestHardeningRegressions(unittest.TestCase):
+    """Regression checks for production hardening, bounds, and pure-stdlib CLI imports."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        TEST_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if TEST_OUT_DIR.is_dir() and not any(TEST_OUT_DIR.iterdir()):
+            TEST_OUT_DIR.rmdir()
+
+    def test_promote_run_guards_corrupt_pointer(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="v24_ptr_", dir=str(TEST_OUT_DIR)))
+        try:
+            s_dir = tmp / "S01"
+            r_part = VersionedRunStore.prepare_run_dir(s_dir, "run_part", create_sheets=False)
+            VersionedRunStore.atomic_write_json(
+                r_part / "manifest.json",
+                {"capture_status": "partial", "audio": {"out_mp3_path": "audio.mp3"}, "slides": []},
+            )
+            (r_part / "audio.mp3").write_bytes(b"\x00" * 100)
+
+            r_ok = VersionedRunStore.prepare_run_dir(s_dir, "run_ok", create_sheets=False)
+            VersionedRunStore.atomic_write_json(
+                r_ok / "manifest.json",
+                {"capture_status": "complete", "audio": {"out_mp3_path": "audio.mp3"}, "slides": []},
+            )
+            (r_ok / "audio.mp3").write_bytes(b"\x00" * 100)
+
+            for text in ("{corrupt-json", "[]", "null", "{}", '{"capture_status":"unknown"}'):
+                with self.subTest(pointer=text):
+                    (s_dir / "current.json").write_text(text, encoding="utf-8")
+                    self.assertFalse(VersionedRunStore.promote_run(s_dir, "run_part", "partial"))
+                    self.assertEqual((s_dir / "current.json").read_text(encoding="utf-8"), text)
+            self.assertTrue(VersionedRunStore.promote_run(s_dir, "run_ok", "complete"))
+            self.assertEqual(json.loads((s_dir / "current.json").read_text(encoding="utf-8"))["run_id"], "run_ok")
+
+            # Also guard unreadable legacy flat manifest against partial/failed overwrite
+            leg = tmp / "S02"
+            r_leg_part = VersionedRunStore.prepare_run_dir(leg, "run_part", create_sheets=False)
+            VersionedRunStore.atomic_write_json(
+                r_leg_part / "manifest.json",
+                {"capture_status": "partial", "audio": {"out_mp3_path": "audio.mp3"}, "slides": []},
+            )
+            (r_leg_part / "audio.mp3").write_bytes(b"\x00" * 100)
+            for text in ("{corrupt-legacy", "[]", "{}", '{"audio":true}'):
+                with self.subTest(legacy=text):
+                    (leg / "manifest.json").write_text(text, encoding="utf-8")
+                    self.assertFalse(VersionedRunStore.promote_run(leg, "run_part", "partial"))
+                    self.assertFalse((leg / "current.json").exists())
+            self.assertTrue(VersionedRunStore.promote_run(leg, "run_part", "partial", force=True))
+        finally:
+            _cleanup(tmp)
+
+    def test_bounded_stderr_drainer_caps_memory_and_keeps_tail(self) -> None:
+        import io
+
+        from core.video_ingest import spawn_bounded_stderr_drainer
+
+        tail_marker = b"mean_volume: -18.5 dB\nmax_volume: -2.0 dB\n"
+        payload = (b"A" * 5000) + (b"B" * 20000) + tail_marker
+        t, get_bytes = spawn_bounded_stderr_drainer(io.BytesIO(payload), max_bytes=1024, tail_bytes=256)
+        t.join(timeout=5.0)
+        out = get_bytes()
+        self.assertLessEqual(len(out), 1024 + 256)
+        self.assertTrue(out.startswith(b"A" * 1024))
+        self.assertTrue(out.endswith(tail_marker))
+
+        t2, get_head = spawn_bounded_stderr_drainer(io.BytesIO(payload), max_bytes=512)
+        t2.join(timeout=5.0)
+        self.assertEqual(get_head(), b"A" * 512)
+
+    def test_keepalive_pool_drop_and_context_manager(self) -> None:
+        from core.mp4_sparse import _KeepAlivePool
+
+        closed: list[str] = []
+
+        class _DummyConn:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def close(self) -> None:
+                closed.append(self.tag)
+
+        c1, c2 = _DummyConn("a"), _DummyConn("b")
+        origin1 = ("https", "one.example", 443)
+        origin2 = ("https", "two.example", 443)
+        with _KeepAlivePool() as pool:
+            pool._get_map()[origin1] = c1  # type: ignore[assignment]
+            pool._get_map()[origin2] = c2  # type: ignore[assignment]
+            pool._all_conns.update({c1, c2})  # type: ignore[arg-type]
+            pool._drop(origin1)
+            self.assertNotIn(c1, pool._all_conns)
+            self.assertEqual(closed, ["a"])
+        self.assertEqual(closed, ["a", "b"])
+        self.assertFalse(pool._get_map())
+
+    def test_rebuild_session_sheets_clean_writes_separate_dir_and_filters_blank_bb(self) -> None:
+        from core.video_ingest import rebuild_session_sheets
+
+        tmp = Path(tempfile.mkdtemp(prefix="v24_rsh_", dir=str(TEST_OUT_DIR)))
+        try:
+            (tmp / "slides").mkdir(parents=True)
+            (tmp / "blackboard").mkdir(parents=True)
+            _make_slide_img(1, "SLIDE 1").save(tmp / "slides" / "slide_01.png")
+
+            blank_bb = Image.new("RGB", (480, 320), (30, 60, 40))
+            blank_bb.save(tmp / "blackboard" / "bb_01_enh.png")
+
+            ink_bb = Image.new("RGB", (480, 320), (30, 60, 40))
+            d = ImageDraw.Draw(ink_bb)
+            for y in range(60, 220, 30):
+                d.line((50, y, 420, y), fill=(245, 245, 245), width=6)
+            ink_bb.save(tmp / "blackboard" / "bb_02_enh.png")
+
+            manifest = {
+                "slides": [{"index": 1, "path": "slides/slide_01.png", "t_start": 0.0, "t_end": 30.0}],
+                "blackboard": [
+                    {"index": 1, "enhanced_path": "blackboard/bb_01_enh.png", "lecture_ts": 5.0},
+                    {"index": 2, "enhanced_path": "blackboard/bb_02_enh.png", "lecture_ts": 20.0},
+                ],
+            }
+            res = rebuild_session_sheets(tmp, manifest, clean=True)
+            self.assertFalse((tmp / "sheets").exists())
+            self.assertTrue(all(p.startswith("sheets_clean/") for p in res["ppt_sheets"] + res["bb_sheets"]))
+            self.assertEqual(len(res["bb_sheets"]), 1)
+
+            # Verify blank BB#01 was filtered out while BB#02 remained
+            from vision.contact_sheet import filter_blackboard_for_sheets
+
+            kept_bb, stats = filter_blackboard_for_sheets(manifest["blackboard"], tmp)
+            self.assertEqual(stats["blank_dropped"], 1)
+            self.assertEqual([b["index"] for b in kept_bb], [2])
+        finally:
+            _cleanup(tmp)
+
+    def test_cli_version_matches_package_metadata(self) -> None:
+        import tomllib
+
+        project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        version = subprocess.check_output(
+            [sys.executable, "-S", "hdu_capture.py", "--version"], cwd=PROJECT_ROOT, text=True, timeout=15
+        )
+        self.assertEqual(version.strip(), f"hdu-capture {project['version']}")
+
+    def test_no_production_asserts_and_stdlib_cli_import(self) -> None:
+        import ast
+
+        root = Path(__file__).resolve().parent.parent
+        py_files = [root / "hdu_capture.py"]
+        for sub in ("core", "audio", "browser", "vision"):
+            py_files.extend(sorted((root / sub).glob("*.py")))
+        hits: list[str] = []
+        for f in py_files:
+            tree = ast.parse(f.read_text(encoding="utf-8"), filename=str(f))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    hits.append(f"{f.relative_to(root)}:{node.lineno}")
+        self.assertEqual(hits, [], f"Production assert found: {hits}")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                "import sys; import hdu_capture; "
+                "bad = [m for m in ('PIL', 'numpy', 'pyaudio', 'pyaudiowpatch') if m in sys.modules]; "
+                "print(','.join(bad))",
+            ],
+            cwd=str(root),
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.stdout.strip(), "", f"Non-stdlib import leaked into CLI startup: {proc.stdout!r}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
