@@ -157,10 +157,10 @@ class V24SuiteTests(unittest.TestCase):
     def test_02_timeline_rollback_partial_tail_and_html_escape(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="v24_tl_", dir=str(TEST_OUT_DIR)))
         try:
-            # S27-style rollback + stationary tail
+            # Playback rolls back once, then stays at the end.
             manifest = {
-                "course": "图学<script>",
-                "session": "S27",
+                "course": "示例课程<script>",
+                "session": "S01",
                 "effective_speed": 2.0,
                 "audio": {"audio_sec": 120.0},
                 "sync_points": [
@@ -183,7 +183,7 @@ class V24SuiteTests(unittest.TestCase):
             # Zero extrapolation past audio end / before start
             self.assertEqual(audio_to_lecture(tl, -5.0)["status"], "out_of_range")
             self.assertEqual(audio_to_lecture(tl, 130.0)["status"], "out_of_range")
-            # Partial S39 clip: outside clip returns []
+            # A timestamp outside a partial clip has no matching audio.
             partial_tl = build_timeline(
                 {
                     "audio": {"audio_sec": 10.0},
@@ -196,7 +196,7 @@ class V24SuiteTests(unittest.TestCase):
             self.assertEqual(lecture_to_audio(partial_tl, 100.0), [])
             # XSS escaping in review.html
             html_path = generate_review_html(
-                {"course": "A<script>alert(1)</script>", "session": "S27"},
+                {"course": "A<script>alert(1)</script>", "session": "S01"},
                 tl,
                 tmp / "review.html",
                 evidence_items=[{"id": "e1", "claim": "<img src=x onerror=alert(1)>", "verification": "verified", "anchors": [{"lecture_s": [60], "audio_s": [30]}]}],
@@ -227,12 +227,12 @@ class V24SuiteTests(unittest.TestCase):
             allocate_worker_sinks(sinks, 1, preferred_keyword="DoesNotExist", strict=True)
 
     def test_04_b3_single_session_policy(self) -> None:
-        p1 = resolve_single_session_policy("S39", is_hdu_target=True, current_page=False, from_start_flag=None)
+        p1 = resolve_single_session_policy("S10", is_hdu_target=True, current_page=False, from_start_flag=None)
         self.assertTrue(p1["require_select"])
-        self.assertEqual(p1["session_num"], 39)
+        self.assertEqual(p1["session_num"], 10)
         self.assertTrue(p1["from_start"])
 
-        p2 = resolve_single_session_policy("S39_clip", is_hdu_target=True, current_page=True, from_start_flag=None)
+        p2 = resolve_single_session_policy("S10_clip", is_hdu_target=True, current_page=True, from_start_flag=None)
         self.assertFalse(p2["require_select"])
         self.assertFalse(p2["from_start"])
 
@@ -275,7 +275,7 @@ class V24SuiteTests(unittest.TestCase):
         self.assertEqual(res_low["action"], "abort")
         self.assertEqual(res_low["stop_reason"], "stalled_buffering")
 
-        # Case C: Near-end pause 7.7s before duration (S11/S19 case) -> clean video_ended
+        # Case C: A pause within the end margin should count as video_ended.
         tr3 = PlaybackProgressTracker(start_now=0.0, near_end_margin_s=10.0, near_end_hold_s=5.0)
         r1 = tr3.update(10.0, start_wall=0.0, audio_sec=10.0, primary_video={"currentTime": 2813.0, "duration": 2820.72, "paused": True, "ended": False, "readyState": 2}, cdp_ok=True, expected_playing=True)
         r2 = tr3.update(15.5, start_wall=0.0, audio_sec=15.5, primary_video={"currentTime": 2813.0, "duration": 2820.72, "paused": True, "ended": False, "readyState": 2}, cdp_ok=True, expected_playing=True)
@@ -292,7 +292,7 @@ class V24SuiteTests(unittest.TestCase):
     def test_06_b5_b6_status_and_versioned_runs(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="v24_runs_", dir=str(TEST_OUT_DIR)))
         try:
-            s_dir = tmp / "S21"
+            s_dir = tmp / "S01"
             # Healthy run 1
             r1 = VersionedRunStore.prepare_run_dir(s_dir, "run_ok")
             (r1 / "audio.mp3").write_bytes(b"\x00" * 20000)

@@ -354,7 +354,7 @@ def _record_single_session(
         req_videos = 2 if args.layout == "双屏" else 1
         vid_ok = cdp.wait_for_videos(timeout=45.0, require_ready=True, wait_hdu_ui=True, min_videos=req_videos)
         if not vid_ok:
-            # Graceful single-stream classroom detection (e.g. S02-style rooms with only 1 <video>)
+            # Some classrooms provide only one video stream.
             if req_videos >= 2 and cdp.wait_for_videos(timeout=5.0, require_ready=True, wait_hdu_ui=True, min_videos=1):
                 layout_degraded = "single_video_only"
                 print(
@@ -2443,7 +2443,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("record", help="Fallback: record silent virtual-sink audio + background PPT/BB.")
     pr.add_argument("--course", required=True)
-    pr.add_argument("--session", default="", help="Single session ID (e.g. S39)")
+    pr.add_argument("--session", default="", help="Single session ID (e.g. S01)")
     pr.add_argument("--sessions", default="", help="Batch session queue (e.g. '37,38,39' or '37-39')")
     pr.add_argument("--current-page", action="store_true", help="Explicitly record whatever page is currently open under --session label")
     pr.add_argument("--strict-sink", action="store_true", help="Fail closed if assigned virtual sink is missing, busy, or mismatched")

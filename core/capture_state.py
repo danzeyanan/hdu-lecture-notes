@@ -30,7 +30,7 @@ HARD_FAIL_STOP_REASONS = frozenset(
 
 
 def parse_session_label_number(session_label: str) -> int | None:
-    """Return session integer if label matches `S39` or `39`; else None."""
+    """Parse a numeric session label with an optional S prefix, or return None."""
     m = re.fullmatch(r"[sS]?(\d+)", str(session_label or "").strip())
     return int(m.group(1)) if m else None
 
@@ -321,7 +321,7 @@ class PlaybackProgressTracker:
         if ended and (now - start_wall) >= 1.5:
             return {"action": "stop", "stop_reason": "video_ended", "video_ready": video_ready, "step_delta": step_abs}
 
-        # Near-end auto-stop (wider 10s margin catches S11 7.72s & S19 6.83s early pauses)
+        # Some players pause a few seconds before the reported duration.
         near_end_zone = duration >= 60.0 and video_ts >= (duration - self.near_end_margin_s)
         if near_end_zone and (paused or step_abs < 0.05):
             if self.near_end_since is None:
