@@ -2,6 +2,12 @@
 
 Repository guide for human and AI contributors working on `hdu-lecture-notes`.
 
+## When the user wants study notes
+
+Read [the course workflow](skill/hdu-lecture-notes/SKILL.md) first. Use the course and sessions the user requested. Reuse existing notes, homework and recordings before fetching anything. Run the tools yourself and return links to the finished notes. Keep source material unless the user requests cleanup.
+
+The real-course example under Verification is for development tests only.
+
 ## Layout
 - `hdu_capture.py` — Unified CLI (`launch`, `handoff`, `fetch`, `ingest`, `record`, `pack`, `link-notes`, `clean`, `sheets`, `status`, `audit`, `timeline`, `read-plan`, `check-notes`). Lazy-imports Win32/PyAudio/Chrome so offline commands run on pure stdlib.
 - `core/video_ingest.py` — MP4 probing, track selection, slide classification, audio extraction, frame decoding, shared bounded stderr drainer, sheet rebuild helper, nominal 1× timing and resumable downloads.
