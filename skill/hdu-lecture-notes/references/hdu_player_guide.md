@@ -17,10 +17,10 @@ $preview = Join-Path $env:TEMP ('hdu_' + [guid]::NewGuid().ToString('N'))
 & $python .\hdu_capture.py pack --course $course --sessions $sections --no-clean --out-dir $preview
 ```
 
-原图也缺失且已获授权时，只补采题目出现的时间段。下例只提取课件图。需要板书时去掉 `--no-blackboard`。
+原图也缺失且已获授权时，只补采题目出现的时间段。默认同时提取课件和可用的黑板画面。
 
 ```powershell
-& $python .\hdu_capture.py fetch --course $course --session '<节次标识>' --auto-open-course --time-range '<开始时间>-<结束时间>' --ppt-interval 1 --no-blackboard --no-audio
+& $python .\hdu_capture.py fetch --course $course --session '<节次标识>' --auto-open-course --time-range '<开始时间>-<结束时间>' --ppt-interval 1 --no-audio
 ```
 
 补采会写入新的 `runs/<run_id>/`，保留完整节次的版本指针。核对题干后在讲义中链接补采版本的实际文件，再打包附图。只写页码短标会解析到当前整节版本。
